@@ -82,6 +82,29 @@ class OllamaService:
             raise RuntimeError(f"Ollama embed request failed: {exc}") from exc
 
 
+async def list_installed_models() -> list[str] | None:
+    """Names of the models installed in Ollama, or None if it is unreachable."""
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.get(f"{settings.ollama_base_url}/api/tags")
+            if response.status_code != 200:
+                return None
+            return [m.get("name", "") for m in response.json().get("models", [])]
+    except Exception:
+        return None
+
+
+def model_installed(required: str, installed: list[str]) -> bool:
+    """True if `required` is among `installed`.
+
+    A tagged name ("qwen3:8b") must match exactly. An untagged name
+    ("nomic-embed-text") matches its ":latest" tag, which is how Ollama lists it.
+    """
+    if ":" in required:
+        return required in installed
+    return required in installed or f"{required}:latest" in installed
+
+
 async def check_health() -> bool:
     """Return True if the Ollama server is reachable."""
     try:

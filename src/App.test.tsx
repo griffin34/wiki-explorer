@@ -20,6 +20,10 @@ vi.mock('./components/GraphView', () => ({
 vi.mock('./components/LogView', () => ({
   default: () => <div data-testid="log-view">LogView</div>,
 }))
+// The readiness gate has its own tests; routing tests render straight through it.
+vi.mock('./components/ReadinessGate', () => ({
+  default: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}))
 
 describe('App routing', () => {
   beforeEach(() => {

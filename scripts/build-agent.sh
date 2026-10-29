@@ -75,6 +75,7 @@ pyinstaller \
     --hidden-import markitdown \
     --collect-all chromadb \
     --collect-all markitdown \
+    --collect-all magika \
     --collect-all onnxruntime \
     main.py
 

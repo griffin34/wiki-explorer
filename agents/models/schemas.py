@@ -58,6 +58,10 @@ class HealthStatus(BaseModel):
     chroma: str
     watchers: int
     wikis: int
+    # True only when Ollama and the search index are up AND every required
+    # model is installed. Clients block the UI until this is true.
+    ready: bool = False
+    missing_models: list[str] = []
 
 
 # Wiki setup (create-wiki workflow)

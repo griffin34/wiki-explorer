@@ -6,7 +6,7 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -46,6 +46,7 @@ from services.llm_router import LLMRouter
 from services.markitdown_service import MarkItDownService
 from services.ollama_service import OllamaService
 from services import ollama_service as _ollama_module
+from services.readiness import Readiness, ReadinessGate, not_ready_message
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,6 +72,52 @@ edit_agent = EditAgent(llm_router, chroma_svc, changelog_svc)
 
 # Wire wiki_agent into ingestion_agent for auto-generation after ingest
 ingestion_agent.wiki_agent = wiki_agent
+
+
+# ---------------------------------------------------------------------------
+# Readiness: nothing that needs a model runs until Ollama and every required
+# model are available. Queued work is held (not failed); endpoints return 503.
+# ---------------------------------------------------------------------------
+
+def required_models() -> list[str]:
+    """Ollama models this install needs, given the saved AI settings.
+
+    Embeddings always run on Ollama. The generation model is needed when
+    Ollama is the active provider, or when it is the automatic fallback.
+    """
+    ai = ai_settings_svc.load()
+    models = [settings.ollama_embed_model]
+    if ai.active_provider == "ollama" or ai.auto_fallback_to_ollama:
+        models.append(settings.ollama_model)
+    return models
+
+
+async def _check_readiness() -> Readiness:
+    installed, chroma_ok = await asyncio.gather(
+        _ollama_module.list_installed_models(),
+        chroma_svc.check_health(),
+    )
+    if installed is None:
+        return Readiness(ready=False, ollama_ok=False, chroma_ok=chroma_ok)
+    missing = tuple(m for m in required_models() if not _ollama_module.model_installed(m, installed))
+    return Readiness(
+        ready=chroma_ok and not missing,
+        ollama_ok=True,
+        chroma_ok=chroma_ok,
+        missing_models=missing,
+    )
+
+
+readiness_gate = ReadinessGate(_check_readiness)
+ingestion_agent.gate = readiness_gate
+wiki_agent.gate = readiness_gate
+
+
+async def require_ready() -> None:
+    """FastAPI dependency: refuse model-backed requests until setup is done."""
+    state = await readiness_gate.status()
+    if not state.ready:
+        raise HTTPException(status_code=503, detail=not_ready_message(state))
 
 # In-memory API keys for this process. Set from env/.env at startup (dev
 # mode) and/or live via POST /settings (Electron, after decrypting its
@@ -169,11 +216,8 @@ async def transient_provider_error_handler(request, exc: TransientProviderError)
 
 @app.get("/health", response_model=HealthStatus)
 async def get_health() -> HealthStatus:
-    ollama_ok, chroma_ok = await asyncio.gather(
-        _ollama_module.check_health(),
-        chroma_svc.check_health(),
-    )
-    statuses = (ollama_ok, chroma_ok)
+    state = await readiness_gate.status(force=True)
+    statuses = (state.ollama_ok, state.chroma_ok)
     if all(statuses):
         overall = "ok"
     elif any(statuses):
@@ -183,10 +227,12 @@ async def get_health() -> HealthStatus:
 
     return HealthStatus(
         status=overall,
-        ollama="ok" if ollama_ok else "unavailable",
-        chroma="ok" if chroma_ok else "unavailable",
+        ollama="ok" if state.ollama_ok else "unavailable",
+        chroma="ok" if state.chroma_ok else "unavailable",
         watchers=len(ingestion_agent._watchers),
         wikis=len(ingestion_agent._wiki_configs),
+        ready=state.ready,
+        missing_models=list(state.missing_models),
     )
 
 
@@ -245,7 +291,7 @@ async def reindex_wiki(wiki_id: str, include_wiki_pages: bool = Query(default=Tr
 # Ingest
 # ---------------------------------------------------------------------------
 
-@app.post("/ingest")
+@app.post("/ingest", dependencies=[Depends(require_ready)])
 async def ingest_file(req: IngestRequest) -> dict:
     file_path = Path(req.file_path)
     if not file_path.exists():
@@ -268,7 +314,7 @@ async def get_ingest_history() -> list[dict]:
 # Wiki generation
 # ---------------------------------------------------------------------------
 
-@app.post("/wiki/generate")
+@app.post("/wiki/generate", dependencies=[Depends(require_ready)])
 async def generate_wiki_page(req: WikiGenerateRequest) -> dict:
     try:
         raw = settings.vaults_file.read_text()
@@ -298,7 +344,7 @@ async def get_wiki_status() -> list[dict]:
 # Wiki Setup (create-wiki workflow)
 # ---------------------------------------------------------------------------
 
-@app.post("/wiki/propose-structure", response_model=WikiSetupProposeResponse)
+@app.post("/wiki/propose-structure", response_model=WikiSetupProposeResponse, dependencies=[Depends(require_ready)])
 async def propose_wiki_structure(req: WikiSetupProposeRequest) -> WikiSetupProposeResponse:
     """Step 1: Propose folder structure based on user's topics and source types."""
     topics_str = ", ".join(req.topics)
@@ -344,7 +390,7 @@ Respond in this exact JSON format only, no other text:
         raise HTTPException(status_code=500, detail=f"Failed to generate structure: {exc}")
 
 
-@app.post("/wiki/setup", response_model=WikiSetupCreateResponse)
+@app.post("/wiki/setup", response_model=WikiSetupCreateResponse, dependencies=[Depends(require_ready)])
 async def setup_wiki(req: WikiSetupCreateRequest) -> WikiSetupCreateResponse:
     """Step 2: Create the wiki folder structure and files."""
     import hashlib
@@ -521,7 +567,7 @@ alwaysApply: true
 # Search
 # ---------------------------------------------------------------------------
 
-@app.post("/search", response_model=SearchResponse)
+@app.post("/search", response_model=SearchResponse, dependencies=[Depends(require_ready)])
 async def search(req: SearchRequest) -> SearchResponse:
     return await search_agent.search(req.wiki_id, req.query, req.top_k)
 
@@ -539,7 +585,7 @@ async def search_suggestions(
 # Edit Agent
 # ---------------------------------------------------------------------------
 
-@app.post("/edit/preview", response_model=EditPreviewResponse)
+@app.post("/edit/preview", response_model=EditPreviewResponse, dependencies=[Depends(require_ready)])
 async def preview_edit(req: EditPreviewRequest) -> EditPreviewResponse:
     """Preview an AI bulk edit based on a natural language instruction."""
     try:
@@ -551,7 +597,7 @@ async def preview_edit(req: EditPreviewRequest) -> EditPreviewResponse:
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-@app.post("/edit/apply", response_model=EditApplyResponse)
+@app.post("/edit/apply", response_model=EditApplyResponse, dependencies=[Depends(require_ready)])
 async def apply_edit(req: EditApplyRequest) -> EditApplyResponse:
     """Apply an approved edit from a preview."""
     try:

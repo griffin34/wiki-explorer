@@ -15,6 +15,7 @@ from config import settings
 from models.schemas import WikiConfig
 from services.chroma_service import ChromaService
 from services.llm_router import LLMRouter
+from services.readiness import ReadinessGate
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +170,7 @@ class WikiAgent:
         self._queue: asyncio.Queue = asyncio.Queue()
         self._processor_task: asyncio.Task | None = None
         self._active: list[dict] = []
+        self.gate: ReadinessGate | None = None  # wired from main.py
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -206,6 +208,9 @@ class WikiAgent:
         try:
             while True:
                 wiki_id, source_file, wiki_config, entry = await self._queue.get()
+                # Stay "pending" until the models are available (see ReadinessGate).
+                if self.gate is not None:
+                    await self.gate.wait_until_ready()
                 entry["status"] = "processing"
                 try:
                     await self.generate_page(wiki_id, source_file, wiki_config)

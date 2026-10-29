@@ -15,11 +15,29 @@ from models.schemas import WikiConfig
 from services.chroma_service import ChromaService
 from services.llm_router import LLMRouter
 from services.markitdown_service import MarkItDownService
+from services.readiness import ReadinessGate
 
 if TYPE_CHECKING:
     from agents.wiki import WikiAgent
 
 logger = logging.getLogger(__name__)
+
+# The single list of file types the ingestion pipeline handles. The live inbox
+# watcher, the startup catch-up scan and reindex must all use it, otherwise a
+# file type can be ingested live but skipped (or dropped from the index) later.
+# Keep in sync with ALLOWED_UPLOAD_EXTENSIONS in server/index.ts (minus images,
+# which have no text to extract).
+SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({
+    ".md", ".txt", ".pdf", ".docx", ".doc", ".pptx", ".ppt",
+    ".xlsx", ".xls", ".csv", ".json", ".html", ".htm", ".xml",
+    ".rst", ".rtf", ".odt", ".epub",
+    # Email and web-archive formats (parsed by MarkItDownService)
+    ".eml", ".msg", ".mht", ".mhtml",
+})
+
+
+def is_supported_document(path: Path) -> bool:
+    return path.suffix.lower() in SUPPORTED_EXTENSIONS
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +126,7 @@ class IngestionAgent:
         self._active: dict[str, dict] = {}  # "{wiki_id}:{file}" → status dict
         self._wiki_configs: dict[str, WikiConfig] = {}  # wiki_id → WikiConfig
         self.wiki_agent: WikiAgent | None = None  # wired from main.py
+        self.gate: ReadinessGate | None = None  # wired from main.py
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -255,15 +274,10 @@ class IngestionAgent:
 
     async def _scan_folder_for_documents(self, folder: Path) -> list[Path]:
         """Recursively find supported document files."""
-        extensions = {
-            ".md", ".txt", ".pdf", ".docx", ".doc", ".pptx", ".ppt",
-            ".xlsx", ".xls", ".csv", ".json", ".html", ".htm", ".xml",
-            ".rst", ".rtf", ".odt", ".epub",
-        }
         def scan():
             results = []
             for f in folder.rglob("*"):
-                if f.is_file() and f.suffix.lower() in extensions:
+                if f.is_file() and is_supported_document(f):
                     results.append(f)
             return results
         return await asyncio.to_thread(scan)
@@ -297,7 +311,7 @@ class IngestionAgent:
                 for change_type, path_str in changes:
                     if change_type in (Change.added, Change.modified):
                         file_path = Path(path_str)
-                        if file_path.is_file():
+                        if file_path.is_file() and is_supported_document(file_path):
                             await self.enqueue_file(wiki_id, file_path)
         except asyncio.CancelledError:
             logger.debug("Inbox watcher for wiki %s cancelled", wiki_id)
@@ -314,16 +328,10 @@ class IngestionAgent:
             # Small delay to let startup complete
             await asyncio.sleep(0.5)
             
-            extensions = {
-                ".md", ".txt", ".pdf", ".docx", ".doc", ".pptx", ".ppt",
-                ".xlsx", ".xls", ".csv", ".json", ".html", ".htm", ".xml",
-                ".rst", ".rtf", ".odt", ".epub",
-            }
-            
             def scan_inbox():
                 files = []
                 for f in inbox_path.iterdir():
-                    if f.is_file() and f.suffix.lower() in extensions:
+                    if f.is_file() and is_supported_document(f):
                         files.append(f)
                 return files
             
@@ -365,6 +373,10 @@ class IngestionAgent:
             while True:
                 wiki_id, file_path = await self._queue.get()
                 key = f"{wiki_id}:{file_path}"
+                # Hold the file as "pending" (not "processing", never "error")
+                # until Ollama and the required models are available.
+                if self.gate is not None:
+                    await self.gate.wait_until_ready()
                 if key in self._active:
                     self._active[key]["status"] = "processing"
                 try:
