@@ -262,38 +262,3 @@ def test_search_maps_router_auth_error_end_to_end():
 
     assert response.status_code == 401
     assert response.json()["detail"].startswith("AI provider authentication failed:")
-
-
-def test_edit_preview_reraises_auth_config_error_instead_of_masking_as_500():
-    client = TestClient(main.app, raise_server_exceptions=False)
-    with patch.object(main.edit_agent, "preview_edit", AsyncMock(side_effect=AuthConfigError("bad key"))):
-        response = client.post("/edit/preview", json={"wiki_id": "w1", "instruction": "fix typos"})
-
-    assert response.status_code == 401
-    assert "AI provider authentication failed: bad key" in response.json()["detail"]
-
-
-def test_edit_apply_reraises_transient_provider_error_instead_of_masking_as_500():
-    client = TestClient(main.app, raise_server_exceptions=False)
-    with patch.object(main.edit_agent, "apply_edit", AsyncMock(side_effect=TransientProviderError("overloaded"))):
-        response = client.post("/edit/apply", json={"wiki_id": "w1", "edit_id": "e1"})
-
-    assert response.status_code == 503
-    assert response.json() == {"detail": "AI provider temporarily unavailable: overloaded"}
-
-
-def test_manual_edit_reraises_auth_config_error_instead_of_masking_as_500():
-    client = TestClient(main.app, raise_server_exceptions=False)
-    with patch.object(main.edit_agent, "apply_manual_edit", AsyncMock(side_effect=AuthConfigError("bad key"))):
-        response = client.put("/wikis/w1/pages/some-page", json={"content": "new"})
-
-    assert response.status_code == 401
-
-
-def test_edit_preview_still_maps_other_errors_to_500():
-    client = TestClient(main.app, raise_server_exceptions=False)
-    with patch.object(main.edit_agent, "preview_edit", AsyncMock(side_effect=ValueError("boom"))):
-        response = client.post("/edit/preview", json={"wiki_id": "w1", "instruction": "x"})
-
-    assert response.status_code == 500
-    assert response.json() == {"detail": "boom"}

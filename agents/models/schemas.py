@@ -88,6 +88,7 @@ class WikiSetupCreateRequest(BaseModel):
     source_types: list[str]
     folders: list[ProposedFolder]
     color: str = "#89b4fa"
+    summary: str = ""  # the proposal's summary, passed back so the build step sees it
 
 
 class WikiSetupCreateResponse(BaseModel):
@@ -129,6 +130,7 @@ class EditPreviewResponse(BaseModel):
     changes: list[PageChange]
     affected_pages: list[str]
     preview_diff: str
+    message: str = ""  # the agent's reply, e.g. why it changed nothing
 
 
 class EditApplyRequest(BaseModel):
@@ -144,6 +146,26 @@ class EditApplyResponse(BaseModel):
     applied_pages: list[str]
     revision_count: int
     changelog_recorded: bool
+    skipped_pages: list[str] = []  # changed since the preview, so not overwritten
+
+
+# ASK
+
+class AskRequest(BaseModel):
+    wiki_id: str
+    question: str
+
+
+class AskPage(BaseModel):
+    page: str  # page id relative to wiki/, without .md, e.g. "people/marcus-lee"
+    title: str
+
+
+class AskResponse(BaseModel):
+    answer: str  # markdown, citing pages as [[wikilinks]]
+    pages: list[AskPage]  # the cited pages that exist
+    seconds: float
+    usage: dict = {}  # backend-specific, e.g. {"credits": 0.4}
 
 
 class ManualEditRequest(BaseModel):

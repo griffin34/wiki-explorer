@@ -160,7 +160,7 @@ def test_health_reports_ready(client):
         ("/ingest", {"wiki_id": "w", "file_path": "/tmp/nope"}),
         ("/search", {"wiki_id": "w", "query": "q"}),
         ("/edit/preview", {"wiki_id": "w", "instruction": "x"}),
-        ("/edit/apply", {"wiki_id": "w", "edit_id": "e"}),
+        ("/ask", {"wiki_id": "w", "question": "q"}),
         ("/wiki/propose-structure", {"wiki_name": "n", "topics": ["t"], "source_types": ["s"]}),
         ("/wiki/setup", {"wiki_name": "n", "wiki_path": "/tmp", "topics": ["t"], "source_types": ["s"], "folders": []}),
     ],
@@ -174,10 +174,8 @@ def test_ai_routes_return_503_until_ready(client, path, body):
 
 
 @pytest.mark.real_readiness
-def test_manual_page_edit_is_not_gated(client):
-    with _set_state(SIGNED_OUT), patch.object(
-        main.edit_agent, "apply_manual_edit", AsyncMock(return_value={"ok": True})
-    ):
-        response = client.put("/wikis/w1/pages/some-page", json={"content": "x"})
+def test_applying_a_previewed_edit_is_not_gated_because_it_uses_no_ai(client):
+    with _set_state(SIGNED_OUT):
+        response = client.post("/edit/apply", json={"wiki_id": "w", "edit_id": "edit_nope"})
 
-    assert response.status_code != 503
+    assert response.status_code == 404  # reached the handler; not 503
