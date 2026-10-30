@@ -1,6 +1,6 @@
 # Agent CLI backend: plan and status
 
-Status as of 2026-10-30. Branch `agent-cli`. Nothing is pushed. Phases 1 to 3 are done.
+Status as of 2026-10-30. Branch `agent-cli`. Nothing is pushed. Phases 1 to 4 are done; what's left is the cleanup questions at the end of phase 4.
 
 ## Why
 
@@ -383,7 +383,40 @@ The original phase 3 plan:
   instruction files (keep them identical apart from front matter). Their current
   line "in-app agents do NOT read wiki.md" becomes false.
 
-### Phase 4: tests, eval, build
+### Phase 4: tests, eval, build (done)
+
+Done:
+- **`agents/evals/eval_add_agent.py`** (`--live`, per backend in `BACKENDS`):
+  runs the app's real two-step ADD job on both fixture sources and checks the
+  README's mechanical expectations (filing and text copy, the expected pages
+  without duplicates, updated facts, the planted contradiction, citations,
+  `index.md`, one `log.md` add entry per source, two `agent_add` history
+  entries, nothing else changed outside `wiki/`). It prints the result wiki for
+  a blind quality read. The seed `wiki.md` gained the template's text-copy
+  rule. First live run (Kiro): 63 s / 0.94 credits and 108 s / 1.70 credits;
+  everything passed except two checks that were too literal ("February 1,
+  2027" vs `2027-02-01`; a `contradiction` tag the page carries for Dana's
+  title). Both checks were fixed and re-verified against that run's output.
+- **Rebuilt the app** (`app/Wiki Explorer-1.0.0-arm64.dmg`, 603 MB app, 221 MB
+  agent bundle, no chromadb) and ran it end to end with an isolated profile
+  (`--user-data-dir=tmp/e2e-userdata`) so no real wiki was registered:
+  - Startup: agent service, readiness (Kiro signed in), server and window;
+    both services on `127.0.0.1` only.
+  - ADD via upload: filed as `raw/emails/2026-10-20-inventory-sync-kickoff.eml`
+    with its text copy, pages written, `agent_add` history, `add` log entry.
+  - ASK: correct answer with three cited pages, 10 s, 0.18 credits.
+  - Manual edit kept the frontmatter and set `updated:`; history showed
+    manual + agent_add; restore to the ADD version worked.
+  - Create wiki (propose + setup): four folders proposed; the build wrote a
+    77-line `wiki.md` with the text-copy, log-format and external-services
+    rules, a `log.md` with an `init` entry, the four rule files, and
+    registered the wiki.
+  - Foreign Origin → 403 (server), foreign Host → 400 (agent service). Quitting
+    stopped both child processes.
+- Not exercised: clicking through the UI itself (no UI automation here), and
+  the not-installed / signed-out startup dialogs (Kiro was signed in).
+
+The original phase 4 plan:
 
 - Update or remove the affected Python and Vitest tests. `useWiki.test.ts`
   already has one failure (it expects a relative URL), which predates this

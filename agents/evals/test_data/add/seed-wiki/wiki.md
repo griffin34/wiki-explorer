@@ -26,6 +26,7 @@ platform-team/
 - raw/ content is IMMUTABLE. Never edit the content of a source file.
 - You DO organize raw/. When something lands in inbox/, read it, rename it YYYY-MM-DD-descriptive-slug (keep the extension), and move it to the right bucket.
 - If you are unsure about the date, use the date you processed it.
+- A file named `<name>.<ext>.md` next to `<name>.<ext>` (e.g. `2026-10-20-thread.eml.md` next to `2026-10-20-thread.eml`) is a readable text copy of that source, made by the Wiki Explorer app. Read the copy, but cite the original file, never treat the copy as a separate source, and keep the two together when moving them.
 
 ## wiki/ rules
 - wiki/ is your territory. You create and maintain everything here. I review but do not hand-edit.
