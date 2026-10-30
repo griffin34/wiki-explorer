@@ -20,10 +20,42 @@ body {
   font-family: 'Inter', system-ui, sans-serif;
 }
 
+/* macOS desktop app: the title bar is hidden and the window buttons sit over
+   the top-left corner, at x 16, y 16 (trafficLightPosition in electron/main.ts).
+   .mac-titlebar is set by src/utils/platform.ts. Elsewhere both sizes are 0. */
+:root {
+  --traffic-lights-width: 0px;  /* the three buttons plus a margin */
+  --titlebar-height: 0px;       /* matches the wiki top bar's height */
+}
+.mac-titlebar {
+  --traffic-lights-width: 80px;
+  --titlebar-height: 47px;
+}
+
+/* An empty strip at the top of the sidebar for the window buttons. Its bottom
+   border lines up with the wiki top bar's. */
+.titlebar-spacer {
+  height: var(--titlebar-height);
+  flex-shrink: 0;
+}
+.mac-titlebar .titlebar-spacer {
+  border-bottom: 1px solid var(--border);
+}
+
+/* The main page's header is centered (max-w-5xl). In a narrow window its left
+   edge reaches the window buttons, so pad it just enough to clear them. */
+.wiki-header > .titlebar-clear {
+  padding-left: max(2rem, min(var(--traffic-lights-width), calc(var(--traffic-lights-width) - (100vw - 64rem) / 2)));
+}
+
 /* Electron window dragging */
 .wiki-topbar,
-.wiki-header {
+.wiki-header,
+.titlebar-spacer {
   -webkit-app-region: drag;
+}
+.no-drag {
+  -webkit-app-region: no-drag;
 }
 .wiki-topbar button,
 .wiki-topbar a,

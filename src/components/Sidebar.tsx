@@ -597,6 +597,8 @@ export default function Sidebar({ wikiId, pages, mode = 'wiki' }: SidebarProps) 
 
   return (
     <div className="wiki-sidebar flex flex-col h-full">
+      {/* Room for the macOS window buttons; zero height elsewhere */}
+      <div className="titlebar-spacer" />
       {/* Header */}
       <div className="px-4 py-3 border-b border-[var(--border)]">
         <div className="flex items-center gap-2 mb-3">

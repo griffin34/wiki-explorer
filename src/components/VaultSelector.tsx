@@ -533,7 +533,7 @@ export default function WikiSelector() {
     <div className="min-h-screen bg-[var(--bg-base)] flex flex-col">
       {/* Header */}
       <header className="wiki-header border-b border-[var(--border)]">
-        <div className="max-w-5xl mx-auto px-8 py-5 flex items-center gap-3">
+        <div className="titlebar-clear max-w-5xl mx-auto px-8 py-5 flex items-center gap-3">
           <div className="w-8 h-8 rounded-lg bg-[var(--accent-faint)] flex items-center justify-center">
             <BookOpen size={16} className="text-[var(--accent)]" />
           </div>

@@ -81,7 +81,7 @@ export default function Layout() {
         {sidebarOpen && (
           <div
             onMouseDown={startResizing}
-            className={`absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-[var(--accent)] transition-colors ${isResizing ? 'bg-[var(--accent)]' : 'bg-transparent'}`}
+            className={`no-drag absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-[var(--accent)] transition-colors ${isResizing ? 'bg-[var(--accent)]' : 'bg-transparent'}`}
           />
         )}
       </aside>
@@ -89,7 +89,12 @@ export default function Layout() {
       {/* Main */}
       <main className="flex flex-col flex-1 min-w-0 overflow-hidden">
         {/* Top bar */}
-        <div className="wiki-topbar flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] flex-shrink-0">
+        <div
+          className="wiki-topbar flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] flex-shrink-0"
+          // With the sidebar hidden, the bar starts at the window's edge, under
+          // the macOS window buttons (--traffic-lights-width is 0 elsewhere)
+          style={sidebarOpen ? undefined : { paddingLeft: 'calc(1rem + var(--traffic-lights-width))' }}
+        >
           <button
             onClick={() => setSidebarOpen((v) => !v)}
             className="p-1.5 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
