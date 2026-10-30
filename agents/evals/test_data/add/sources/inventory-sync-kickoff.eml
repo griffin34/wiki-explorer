@@ -1,0 +1,21 @@
+From: Priya Shah <priya.shah@example.com>
+To: Platform Team <platform-team@example.com>
+Subject: Inventory Sync kickoff and team updates
+Date: Tue, 20 Oct 2026 09:14:00 -0700
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Hi all,
+
+Quick summary from this morning's kickoff for Inventory Sync.
+
+- Marcus Lee will lead Inventory Sync. Congratulations again to Marcus on his promotion to Senior Software Engineer in September.
+- The project replaces the nightly inventory batch job with an event-driven pipeline built on the Order Events Service.
+- Target launch is January 15, 2027.
+- Dana Ortiz (VP, Supply Chain) is our executive stakeholder and wants a written status update every Friday.
+- Aisha Khan joins us this week from the Payments team. She will own data validation for the new pipeline and is working toward an on-call certification this quarter.
+
+Open risk: the Order Events Service has no SLA for event delivery yet. Marcus is meeting its owning team on Thursday.
+
+Thanks,
+Priya
