@@ -1,7 +1,7 @@
-import { app, BrowserWindow, shell, Menu, dialog, ipcMain, safeStorage } from 'electron'
+import { app, BrowserWindow, shell, Menu, dialog, ipcMain } from 'electron'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { spawn, ChildProcess, execSync } from 'child_process'
+import { spawn, ChildProcess } from 'child_process'
 import fs from 'fs'
 import net from 'net'
 
@@ -14,36 +14,27 @@ const isDev = !app.isPackaged
 let mainWindow: BrowserWindow | null = null
 let splashWindow: BrowserWindow | null = null
 let serverProcess: ChildProcess | null = null
-let chromaProcess: ChildProcess | null = null
-let ollamaProcess: ChildProcess | null = null
 let agentProcess: ChildProcess | null = null
 
 // Ports - apiPort is dynamic in production to avoid conflicts
 let apiPort = 3001
 const VITE_PORT = 5173
 const AGENT_PORT = 8000
-const CHROMA_PORT = 8001
-const OLLAMA_PORT = 11434
 
 // AI service status tracking
 interface AIServiceStatus {
-  ollama: 'starting' | 'ready' | 'unavailable'
-  chroma: 'starting' | 'ready' | 'unavailable'
+  /** The Python agent service (runs the agent CLI jobs) */
   agent: 'starting' | 'ready' | 'unavailable'
-  /** Required Ollama models downloaded and the agent reporting ready */
-  models: 'starting' | 'ready' | 'unavailable'
-  overall: 'starting' | 'ready' | 'degraded' | 'unavailable'
-  activeProvider: string
-  providerConfigured: boolean
+  /** The agent CLI it uses (e.g. Kiro CLI): installed and signed in */
+  backend: 'starting' | 'ready' | 'unavailable'
+  backendName: string
+  overall: 'starting' | 'ready' | 'unavailable'
 }
 let aiStatus: AIServiceStatus = {
-  ollama: 'starting',
-  chroma: 'starting',
   agent: 'starting',
-  models: 'starting',
+  backend: 'starting',
+  backendName: '',
   overall: 'starting',
-  activeProvider: 'ollama',
-  providerConfigured: true,
 }
 
 /**
@@ -53,24 +44,6 @@ function updateSplashStatus(status: string): void {
   if (splashWindow && !splashWindow.isDestroyed()) {
     splashWindow.webContents.executeJavaScript(
       `document.getElementById('status').textContent = ${JSON.stringify(status)}`
-    ).catch(() => { /* ignore */ })
-  }
-}
-
-/**
- * Show a progress bar on the splash (0-100), or hide it with null.
- */
-function updateSplashProgress(percent: number | null): void {
-  if (splashWindow && !splashWindow.isDestroyed()) {
-    splashWindow.webContents.executeJavaScript(
-      `(function (p) {
-        var wrap = document.getElementById('progress');
-        var bar = document.getElementById('bar');
-        if (!wrap || !bar) return;
-        if (p === null) { wrap.hidden = true; return; }
-        wrap.hidden = false;
-        bar.style.width = p + '%';
-      })(${JSON.stringify(percent)})`
     ).catch(() => { /* ignore */ })
   }
 }
@@ -155,71 +128,6 @@ function ensureUserData(): void {
 }
 
 /**
- * Path to the encrypted provider-API-key store. Lives in Electron's own
- * userData dir regardless of dev/prod — this is Electron-only bookkeeping,
- * never read directly by the Python agent (which only ever sees a decrypted
- * key via env var or POST /settings).
- */
-function getSecretsFilePath(): string {
-  return path.join(app.getPath('userData'), 'data', '.secrets.enc')
-}
-
-/** provider id -> base64-encoded encrypted API key */
-function loadEncryptedKeys(): Record<string, string> {
-  const filePath = getSecretsFilePath()
-  if (!fs.existsSync(filePath)) return {}
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf-8'))
-  } catch {
-    return {}
-  }
-}
-
-function saveProviderKeyEncrypted(providerId: string, apiKey: string): void {
-  const filePath = getSecretsFilePath()
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const keys = loadEncryptedKeys()
-  keys[providerId] = safeStorage.encryptString(apiKey).toString('base64')
-  fs.writeFileSync(filePath, JSON.stringify(keys, null, 2))
-}
-
-function decryptProviderKey(providerId: string): string | null {
-  const keys = loadEncryptedKeys()
-  const encoded = keys[providerId]
-  if (!encoded) return null
-  try {
-    return safeStorage.decryptString(Buffer.from(encoded, 'base64'))
-  } catch (err) {
-    console.error(`[Electron] Failed to decrypt key for ${providerId}:`, err)
-    return null
-  }
-}
-
-/** Provider ids that currently have a decryptable key stored. */
-function getConfiguredProviderIds(): string[] {
-  return Object.keys(loadEncryptedKeys()).filter((id) => decryptProviderKey(id) !== null)
-}
-
-const AGENT_ENV_VAR_BY_PROVIDER: Record<string, string> = {
-  anthropic: 'ANTHROPIC_API_KEY',
-  openai: 'OPENAI_API_KEY',
-  xai: 'XAI_API_KEY',
-}
-
-/** Push a freshly-saved key into the already-running agent process without a restart. */
-async function pushProviderKeyToAgent(providerId: string, apiKey: string): Promise<void> {
-  try {
-    await fetch(`http://localhost:${AGENT_PORT}/providers/${providerId}/key`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ api_key: apiKey }),
-    })
-  } catch (err) {
-    console.warn('[Electron] Could not push provider key to agent (it may not be running yet):', err)
-  }
-}
-
-/**
  * Find the content root for a wiki (where raw/ and wiki/ directories are).
  * Matches the logic in server/index.ts and agents/ingestion.py
  */
@@ -259,446 +167,161 @@ function getProjectRoot(): string {
 }
 
 /**
- * Check if a command exists on the system.
- * For GUI apps on macOS, `which` may not find commands in /usr/local/bin,
- * so we also check common installation paths directly.
- */
-function commandExists(cmd: string): boolean {
-  // Common paths where commands might be installed (especially on macOS)
-  const commonPaths = [
-    `/usr/local/bin/${cmd}`,
-    `/opt/homebrew/bin/${cmd}`,
-    `/usr/bin/${cmd}`,
-    `${process.env.HOME}/.local/bin/${cmd}`,
-  ]
-  
-  // Check common paths first (more reliable for GUI apps)
-  for (const cmdPath of commonPaths) {
-    if (fs.existsSync(cmdPath)) {
-      return true
-    }
-  }
-  
-  // Fall back to which
-  try {
-    execSync(`which ${cmd}`, { stdio: 'ignore' })
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
  * Check if a port is in use
  */
 async function isPortInUse(port: number): Promise<boolean> {
   try {
-    const response = await fetch(`http://localhost:${port}`)
+    const response = await fetch(`http://127.0.0.1:${port}`)
     return response.ok || response.status < 500
   } catch {
     return false
   }
 }
 
-/**
- * Start ChromaDB service
- * In production: uses embedded mode (no server needed, handled by agent)
- * In development: starts a separate ChromaDB server
- */
-async function startChroma(): Promise<void> {
-  if (!isDev) {
-    // Production: embedded mode - ChromaDB runs inside the agent process
-    console.log('[Electron] Production mode: ChromaDB will run embedded in agent')
-    aiStatus.chroma = 'ready'  // Will be verified when agent starts
-    return
-  }
-  
-  // Development: start separate ChromaDB server
-  if (await isPortInUse(CHROMA_PORT)) {
-    console.log('[Electron] ChromaDB already running on port', CHROMA_PORT)
-    aiStatus.chroma = 'ready'
-    return
-  }
-
-  const projectRoot = getProjectRoot()
-  const isWindows = process.platform === 'win32'
-  const venvPython = isWindows
-    ? path.join(projectRoot, 'agents', '.venv', 'Scripts', 'python.exe')
-    : path.join(projectRoot, 'agents', '.venv', 'bin', 'python')
-  
-  if (!fs.existsSync(venvPython)) {
-    console.warn('[Electron] Python venv not found, skipping ChromaDB')
-    aiStatus.chroma = 'unavailable'
-    return
-  }
-
-  console.log('[Electron] Starting ChromaDB server...')
-  chromaProcess = spawn(venvPython, ['-m', 'chromadb.cli.cli', 'run', '--port', String(CHROMA_PORT), '--path', path.join(projectRoot, '.chroma-data')], {
-    cwd: projectRoot,
-    stdio: 'pipe',
-    env: { ...process.env },
-  })
-
-  chromaProcess.stdout?.on('data', (data) => console.log('[ChromaDB]', data.toString().trim()))
-  chromaProcess.stderr?.on('data', (data) => console.log('[ChromaDB]', data.toString().trim()))
-  chromaProcess.on('error', (err) => {
-    console.error('[ChromaDB] Error:', err)
-    aiStatus.chroma = 'unavailable'
-  })
-
-  // Wait for ChromaDB to be ready (with graceful timeout)
-  const ready = await waitForServerWithStatus(`http://localhost:${CHROMA_PORT}/api/v1/heartbeat`, 30)
-  if (ready) {
-    aiStatus.chroma = 'ready'
-    console.log('[Electron] ChromaDB ready')
-  } else {
-    aiStatus.chroma = 'unavailable'
-    console.warn('[Electron] ChromaDB failed to start')
-  }
-}
-
-/**
- * Find the Ollama binary path
- */
-function findOllamaPath(): string | null {
-  const isWindows = process.platform === 'win32'
-  
-  if (isWindows) {
-    // Windows paths
-    const windowsPaths = [
-      `${process.env.LOCALAPPDATA}\\Programs\\Ollama\\ollama.exe`,
-      `${process.env.PROGRAMFILES}\\Ollama\\ollama.exe`,
-      `${process.env['PROGRAMFILES(X86)']}\\Ollama\\ollama.exe`,
-    ]
-    
-    for (const cmdPath of windowsPaths) {
-      if (cmdPath && fs.existsSync(cmdPath)) {
-        return cmdPath
-      }
-    }
-    
-    // Try where as fallback (Windows equivalent of which)
-    try {
-      return execSync('where ollama', { encoding: 'utf-8' }).trim().split('\n')[0]
-    } catch {
-      return null
-    }
-  }
-  
-  // macOS/Linux paths
-  const commonPaths = [
-    '/usr/local/bin/ollama',
-    '/opt/homebrew/bin/ollama',
-    '/usr/bin/ollama',
-    `${process.env.HOME}/.local/bin/ollama`,
-    // macOS Ollama.app internal binary (fallback if CLI symlink not created)
-    '/Applications/Ollama.app/Contents/Resources/ollama',
-  ]
-  
-  for (const cmdPath of commonPaths) {
-    if (fs.existsSync(cmdPath)) {
-      return cmdPath
-    }
-  }
-  
-  // Try which as fallback
-  try {
-    return execSync('which ollama', { encoding: 'utf-8' }).trim()
-  } catch {
-    return null
-  }
-}
-
-/**
- * Check if Homebrew is installed (macOS)
- */
-function findBrewPath(): string | null {
-  const brewPaths = ['/opt/homebrew/bin/brew', '/usr/local/bin/brew']
-  for (const p of brewPaths) {
-    if (fs.existsSync(p)) return p
-  }
-  return null
-}
-
-/**
- * Install Ollama automatically
- * - macOS: Uses Homebrew if available, otherwise downloads official installer
- * - Linux: Uses official install script
- * - Windows: Uses winget if available
- */
-async function installOllama(): Promise<boolean> {
-  const platform = process.platform
-  
-  console.log('[Electron] Attempting to install Ollama...')
-  updateSplashStatus('Installing Ollama...')
-  
-  try {
-    if (platform === 'darwin') {
-      // macOS: prefer Homebrew
-      const brewPath = findBrewPath()
-      if (brewPath) {
-        console.log('[Electron] Installing Ollama via Homebrew...')
-        execSync(`${brewPath} install ollama`, { 
-          stdio: 'inherit',
-          timeout: 300000, // 5 minute timeout
-        })
-        return true
-      } else {
-        // Download and open the official DMG
-        console.log('[Electron] Homebrew not found, downloading Ollama installer...')
-        const downloadUrl = 'https://ollama.com/download/Ollama-darwin.zip'
-        const downloadPath = path.join(app.getPath('temp'), 'Ollama-darwin.zip')
-        const installPath = '/Applications/Ollama.app'
-        
-        // Download using curl (available on all macOS)
-        execSync(`curl -fsSL -o "${downloadPath}" "${downloadUrl}"`, {
-          stdio: 'inherit',
-          timeout: 120000, // 2 minute timeout
-        })
-        
-        // Unzip to Applications
-        execSync(`unzip -o -q "${downloadPath}" -d /Applications`, {
-          stdio: 'inherit',
-        })
-        
-        // Clean up
-        fs.unlinkSync(downloadPath)
-        
-        // Start Ollama app (it installs the CLI and starts the service)
-        if (fs.existsSync(installPath)) {
-          execSync(`open "${installPath}"`)
-          // Wait for Ollama to set up
-          await new Promise(r => setTimeout(r, 5000))
-          return true
-        }
-      }
-    } else if (platform === 'win32') {
-      // Windows: use winget if available
-      console.log('[Electron] Installing Ollama via winget...')
-      try {
-        execSync('winget install --id Ollama.Ollama --accept-package-agreements --accept-source-agreements --silent', {
-          stdio: 'inherit',
-          shell: 'cmd.exe',
-          timeout: 300000, // 5 minute timeout
-        })
-        // Refresh PATH to find newly installed ollama
-        const newPath = execSync('powershell -Command "[Environment]::GetEnvironmentVariable(\'Path\',\'Machine\') + \';\' + [Environment]::GetEnvironmentVariable(\'Path\',\'User\')"', {
-          encoding: 'utf-8',
-          shell: 'cmd.exe',
-        }).trim()
-        process.env.PATH = newPath
-        return true
-      } catch {
-        console.warn('[Electron] winget not available or failed')
-      }
-    } else if (platform === 'linux') {
-      // Linux: use official install script
-      console.log('[Electron] Installing Ollama via official script...')
-      execSync('curl -fsSL https://ollama.com/install.sh | sh', {
-        stdio: 'inherit',
-        shell: '/bin/bash',
-        timeout: 300000, // 5 minute timeout
-      })
-      return true
-    }
-  } catch (err) {
-    console.error('[Electron] Failed to install Ollama:', err)
-  }
-  
-  return false
-}
-
-/**
- * Start Ollama service
- */
-async function startOllama(): Promise<void> {
-  if (await isPortInUse(OLLAMA_PORT)) {
-    console.log('[Electron] Ollama already running on port', OLLAMA_PORT)
-    aiStatus.ollama = 'ready'
-    return
-  }
-
-  let ollamaPath = findOllamaPath()
-  
-  // Auto-install if not found
-  if (!ollamaPath) {
-    console.log('[Electron] Ollama not found, attempting installation...')
-    const installed = await installOllama()
-    if (installed) {
-      // Re-check for Ollama after installation
-      ollamaPath = findOllamaPath()
-    }
-  }
-  
-  if (!ollamaPath) {
-    console.warn('[Electron] Ollama installation failed or not available.')
-    aiStatus.ollama = 'unavailable'
-    return
-  }
-
-  console.log('[Electron] Starting Ollama from:', ollamaPath)
-  ollamaProcess = spawn(ollamaPath, ['serve'], {
-    stdio: 'pipe',
-    env: { ...process.env },
-  })
-
-  ollamaProcess.stdout?.on('data', (data) => console.log('[Ollama]', data.toString().trim()))
-  ollamaProcess.stderr?.on('data', (data) => console.log('[Ollama]', data.toString().trim()))
-  ollamaProcess.on('error', (err) => {
-    console.error('[Ollama] Error:', err)
-    aiStatus.ollama = 'unavailable'
-  })
-
-  // Wait for Ollama to be ready (with graceful timeout)
-  const ready = await waitForServerWithStatus(`http://localhost:${OLLAMA_PORT}`, 30)
-  if (ready) {
-    aiStatus.ollama = 'ready'
-    console.log('[Electron] Ollama ready')
-    // Models are checked and downloaded by ensureAIReady() once the agent is
-    // up, which blocks the window from opening until everything is available.
-  } else {
-    aiStatus.ollama = 'unavailable'
-    console.warn('[Electron] Ollama failed to start')
-  }
-}
-
-/** The fields of the agent's GET /health that startup cares about. */
+/** The fields of the agent service's GET /health that startup uses. */
 interface AgentHealth {
-  status: string
-  ollama: string
   ready: boolean
-  missing_models: string[]
+  backend_name?: string
+  installed?: boolean
+  signed_in?: boolean
+  detail?: string
+  install_url?: string | null
+  sign_in_command?: string[] | null
 }
 
 let isQuitting = false
-let setupAbort: AbortController | null = null
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 async function fetchAgentHealth(): Promise<AgentHealth | null> {
   try {
-    const res = await fetch(`http://localhost:${AGENT_PORT}/health`)
+    const res = await fetch(`http://127.0.0.1:${AGENT_PORT}/health`)
     return res.ok ? ((await res.json()) as AgentHealth) : null
   } catch {
     return null
   }
 }
 
-function formatBytes(n: number): string {
-  return n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`
+/** Quote one argument for a POSIX shell script. */
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`
 }
 
 /**
- * Download one model through Ollama's streaming pull API, showing real
- * progress on the splash. Resolves only when Ollama reports success.
+ * Open a Terminal window that runs the agent CLI's sign-in command. Sign-in can
+ * ask questions and opens the browser, so it needs a real terminal. A
+ * `.command` file opens in Terminal without extra macOS permissions.
+ * Returns false where this isn't supported, so the caller shows the command.
  */
-async function pullOllamaModel(model: string, signal: AbortSignal): Promise<void> {
-  console.log(`[Electron] Pulling Ollama model: ${model}`)
-  updateSplashStatus(`Downloading ${model}...`)
-  updateSplashProgress(0)
+async function openSignInTerminal(command: string[]): Promise<boolean> {
+  if (process.platform !== 'darwin') return false
+  const script = path.join(app.getPath('userData'), 'agent-sign-in.command')
+  fs.writeFileSync(
+    script,
+    [
+      '#!/bin/bash',
+      'clear',
+      'echo "Signing in for Wiki Explorer. Follow the steps below; a browser window may open."',
+      'echo',
+      command.map(shellQuote).join(' '),
+      'echo',
+      'echo "You can close this window and go back to Wiki Explorer."',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  )
+  const error = await shell.openPath(script)
+  return error === ''
+}
 
-  const res = await fetch(`http://localhost:${OLLAMA_PORT}/api/pull`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, stream: true }),
-    signal,
+/**
+ * Show a startup dialog over the splash. Returns the index of the button clicked.
+ */
+async function startupDialog(message: string, detail: string, buttons: string[]): Promise<number> {
+  splashWindow?.hide() // the always-on-top splash would cover the dialog
+  const { response } = await dialog.showMessageBox({
+    type: 'warning',
+    title: 'Wiki Explorer',
+    message,
+    detail,
+    buttons,
+    defaultId: 0,
+    cancelId: buttons.length - 1,
   })
-  if (!res.ok || !res.body) {
-    throw new Error(`Ollama would not download ${model} (HTTP ${res.status}).`)
-  }
-
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let succeeded = false
-
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let newline: number
-    while ((newline = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, newline).trim()
-      buffer = buffer.slice(newline + 1)
-      if (!line) continue
-      const msg = JSON.parse(line) as {
-        status?: string
-        error?: string
-        total?: number
-        completed?: number
-      }
-      if (msg.error) throw new Error(`Downloading ${model} failed: ${msg.error}`)
-      if (msg.status === 'success') succeeded = true
-      if (msg.total && msg.completed !== undefined) {
-        const pct = Math.min(100, Math.floor((msg.completed / msg.total) * 100))
-        updateSplashProgress(pct)
-        updateSplashStatus(
-          `Downloading ${model}... ${pct}% (${formatBytes(msg.completed)} of ${formatBytes(msg.total)})`
-        )
-      } else if (msg.status) {
-        updateSplashStatus(`${model}: ${msg.status}`)
-      }
-    }
-  }
-  if (!succeeded) throw new Error(`The download of ${model} stopped before it finished.`)
-  updateSplashProgress(null)
+  splashWindow?.show()
+  return response
 }
 
 /**
- * Block until the AI stack is fully usable: Ollama is up, every model the
- * agent says it needs is downloaded, and the agent itself reports ready.
- * The agent is the single source of truth for which models are required.
- * Throws a user-facing message if that can't be achieved.
+ * Block until the agent CLI is installed and signed in, helping the user get
+ * there. Resolves true when ready, false if the user chose to quit. Throws a
+ * user-facing message if the agent service itself isn't working.
  */
-async function ensureAIReady(): Promise<void> {
-  aiStatus.models = 'starting'
-  setupAbort = new AbortController()
-  const { signal } = setupAbort
-
-  if (aiStatus.ollama !== 'ready') throw new Error('Ollama could not be started or installed.')
+async function ensureAIReady(): Promise<boolean> {
   if (aiStatus.agent !== 'ready') throw new Error('The AI agent service could not be started.')
-
-  updateSplashStatus('Checking AI models...')
-  const waitDeadline = Date.now() + 60_000
-  let pullRounds = 0
+  updateSplashStatus('Checking the AI agent...')
 
   for (;;) {
     const health = await fetchAgentHealth()
     if (!health) throw new Error('The AI agent service is not responding.')
-    if (typeof health.ready !== 'boolean') {
-      // An agent from before readiness reporting (e.g. one left running from
-      // an older build) can't tell us whether the models are available.
+    if (typeof health.ready !== 'boolean' || health.installed === undefined) {
+      // An agent service from an older build (for example one still running)
+      // can't report on the agent CLI.
       throw new Error(
         `An older AI agent service is already running on port ${AGENT_PORT}. ` +
           'Quit it (or the other Wiki Explorer) and try again.'
       )
     }
+    aiStatus.backendName = health.backend_name || 'the AI agent'
     if (health.ready) {
-      aiStatus.models = 'ready'
-      updateSplashProgress(null)
-      return
+      aiStatus.backend = 'ready'
+      return true
     }
-    if (health.ollama !== 'ok') throw new Error('Ollama stopped responding.')
+    aiStatus.backend = 'unavailable'
+    const name = health.backend_name || 'The AI agent'
 
-    const missing = health.missing_models ?? []
-    if (missing.length > 0) {
-      // Each round downloads everything still missing; if the agent still
-      // reports missing models after several rounds, something is wrong.
-      if (++pullRounds > 3) {
-        throw new Error(`Still missing after downloading: ${missing.join(', ')}.`)
-      }
-      for (const model of missing) {
-        await pullOllamaModel(model, signal)
+    if (!health.installed) {
+      const choice = await startupDialog(
+        `Wiki Explorer needs ${name}`,
+        `Wiki Explorer does its AI work with ${name}, using your account. Install it, then click Retry.`,
+        ['Retry', 'Open download page', 'Quit'],
+      )
+      if (choice === 2) return false
+      if (choice === 1 && health.install_url) await shell.openExternal(health.install_url)
+      continue
+    }
+
+    if (!health.signed_in) {
+      const command = health.sign_in_command ?? []
+      const choice = await startupDialog(
+        `Sign in to ${name}`,
+        `Wiki Explorer uses your ${name} account for its AI work. Click "Sign in" to open a ` +
+          'sign-in window. Finish signing in there, and Wiki Explorer continues on its own.',
+        ['Sign in', 'Retry', 'Quit'],
+      )
+      if (choice === 2) return false
+      if (choice === 0) {
+        const opened = command.length > 0 && (await openSignInTerminal(command))
+        if (!opened) {
+          await startupDialog(
+            `Sign in to ${name}`,
+            `Run this in a terminal, then click OK:\n\n${command.join(' ') || 'the sign-in command'}`,
+            ['OK'],
+          )
+          continue
+        }
+        // Wait for sign-in to finish (up to 10 minutes), then check again.
+        updateSplashStatus(`Waiting for you to sign in to ${name}...`)
+        for (let i = 0; i < 300 && !isQuitting; i++) {
+          await sleep(2000)
+          if ((await fetchAgentHealth())?.ready) break
+        }
+        if (isQuitting) return false
       }
       continue
     }
 
-    // Not ready, but nothing to download (e.g. the search index is starting).
-    if (Date.now() > waitDeadline) {
-      throw new Error('The AI services did not become ready in time.')
-    }
-    updateSplashStatus('Waiting for AI services...')
-    await sleep(1000)
+    throw new Error(health.detail || `${name} is not ready.`)
   }
 }
 
@@ -758,23 +381,15 @@ async function startAgentService(): Promise<void> {
   const agentEnv: NodeJS.ProcessEnv = {
     ...process.env,
     PYTHONUNBUFFERED: '1',
+    // Where the agent posts progress events (the server's port is picked first).
+    EXPRESS_URL: `http://127.0.0.1:${apiPort}`,
   }
 
-  // Restore any previously-saved provider keys (decrypted in-memory only,
-  // never written back to a plaintext file by this process).
-  for (const providerId of getConfiguredProviderIds()) {
-    const key = decryptProviderKey(providerId)
-    const envVar = AGENT_ENV_VAR_BY_PROVIDER[providerId]
-    if (key && envVar) agentEnv[envVar] = key
-  }
-
-  // Production: use embedded ChromaDB mode
   if (!isDev) {
     const userDataDir = getUserDataDir()
-    agentEnv.CHROMA_EMBEDDED = 'true'
-    agentEnv.CHROMA_PATH = path.join(userDataDir, 'chroma')
     agentEnv.VAULTS_FILE = path.join(userDataDir, 'vaults.json')
-    agentEnv.AI_SETTINGS_FILE = path.join(userDataDir, 'ai-settings.json')
+    // The wiki template (prompts and rule files) ships as an extra resource.
+    agentEnv.WIKI_TEMPLATE_DIR = path.join(process.resourcesPath, 'wiki-template')
   }
 
   console.log('[Electron] Starting agent service:', agentCommand)
@@ -792,24 +407,10 @@ async function startAgentService(): Promise<void> {
   })
 
   // Wait for agent to be ready (with graceful timeout)
-  const ready = await waitForServerWithStatus(`http://localhost:${AGENT_PORT}/health`, 30)
+  const ready = await waitForServerWithStatus(`http://127.0.0.1:${AGENT_PORT}/health`, 30)
   if (ready) {
     aiStatus.agent = 'ready'
     console.log('[Electron] Agent service ready')
-    try {
-      const settingsRes = await fetch(`http://localhost:${AGENT_PORT}/settings`)
-      if (settingsRes.ok) {
-        const data = await settingsRes.json() as {
-          active_provider: string
-          keys_configured: Record<string, boolean>
-        }
-        aiStatus.activeProvider = data.active_provider
-        aiStatus.providerConfigured =
-          data.active_provider === 'ollama' || !!data.keys_configured[data.active_provider]
-      }
-    } catch {
-      // Non-fatal — status just won't reflect the active provider this run.
-    }
   } else {
     aiStatus.agent = 'unavailable'
     console.warn('[Electron] Agent service failed to start')
@@ -817,20 +418,11 @@ async function startAgentService(): Promise<void> {
 }
 
 /**
- * Update the overall AI status based on individual service states
+ * Update the overall AI status from the agent service and its CLI.
  */
 function updateOverallAIStatus(): void {
-  const services = [aiStatus.ollama, aiStatus.chroma, aiStatus.agent, aiStatus.models]
-  
-  if (services.every(s => s === 'ready')) {
-    aiStatus.overall = 'ready'
-  } else if (services.every(s => s === 'unavailable')) {
-    aiStatus.overall = 'unavailable'
-  } else if (services.some(s => s === 'starting')) {
-    aiStatus.overall = 'starting'
-  } else {
-    aiStatus.overall = 'degraded'
-  }
+  const parts = [aiStatus.agent, aiStatus.backend]
+  aiStatus.overall = parts.every((p) => p === 'ready') ? 'ready' : parts.some((p) => p === 'starting') ? 'starting' : 'unavailable'
 }
 
 /**
@@ -839,7 +431,6 @@ function updateOverallAIStatus(): void {
  * Returns true to retry, false if they chose to quit (the app is quitting).
  */
 async function askRetryOrQuit(message: string, detail: string): Promise<boolean> {
-  updateSplashProgress(null)
   splashWindow?.hide() // the always-on-top splash would cover the dialog
   const { response } = await dialog.showMessageBox({
     type: 'error',
@@ -865,53 +456,40 @@ async function startAIServices(): Promise<boolean> {
   console.log('[Electron] Starting AI services...')
 
   if (process.env.WIKI_SKIP_AI_GATE === '1') {
-    // Escape hatch for UI work on a machine without Ollama or the Python venv.
+    // Escape hatch for UI work on a machine without the agent CLI or the Python venv.
     console.warn('[Electron] WIKI_SKIP_AI_GATE=1: not waiting for AI services')
     return true
   }
-  
-  updateSplashStatus('Checking ChromaDB...')
-  await startChroma()
-  updateSplashStatus('Starting Ollama...')
-  await startOllama()
-  updateSplashStatus('Starting agent service...')
+
+  updateSplashStatus('Starting the AI agent service...')
   await startAgentService()
 
-  // Do not open the app until the AI stack is fully available. On failure the
-  // user can retry or quit; there is deliberately no "continue anyway".
+  // Don't open the app until the agent CLI is usable. On failure the user can
+  // retry or quit; there is deliberately no "continue anyway".
   for (;;) {
     try {
-      await ensureAIReady()
+      if (!(await ensureAIReady())) {
+        app.quit()
+        return false
+      }
       break
     } catch (err) {
       if (isQuitting) return false
       const message = err instanceof Error ? err.message : String(err)
       console.error('[Electron] AI setup failed:', message)
-      aiStatus.models = 'unavailable'
-      updateSplashProgress(null)
-
+      aiStatus.backend = 'unavailable'
       const retry = await askRetryOrQuit(
-        'Wiki Explorer could not finish setting up its AI services.',
-        `${message}\n\nThe app stays closed until setup completes, so nothing runs ` +
-          'against missing models. Retry once the problem is fixed (for example, after ' +
-          'reconnecting to the internet).'
+        'Wiki Explorer could not start its AI services.',
+        `${message}\n\nThe app stays closed until they work, so nothing runs half set up.`
       )
       if (!retry) return false
       updateSplashStatus('Retrying...')
-      if (!(await isPortInUse(OLLAMA_PORT))) await startOllama()
       if (!(await isPortInUse(AGENT_PORT))) await startAgentService()
     }
   }
-  
-  // Update overall status
+
   updateOverallAIStatus()
-  console.log('[Electron] AI services status:', aiStatus.overall)
-  
-  // Log individual statuses
-  console.log(`[Electron] - Ollama: ${aiStatus.ollama}`)
-  console.log(`[Electron] - ChromaDB: ${aiStatus.chroma}`)
-  console.log(`[Electron] - Agent: ${aiStatus.agent}`)
-  console.log(`[Electron] - Models: ${aiStatus.models}`)
+  console.log(`[Electron] AI services: ${aiStatus.overall} (agent ${aiStatus.agent}, ${aiStatus.backendName} ${aiStatus.backend})`)
   return true
 }
 
@@ -935,14 +513,6 @@ async function startServer(): Promise<boolean> {
   if (serverProcess) {
     serverProcess.kill()
     serverProcess = null
-  }
-
-  // Find an available port for the API server
-  try {
-    apiPort = await findAvailablePort(3001)
-    console.log(`[Electron] Using port ${apiPort} for API server`)
-  } catch (err) {
-    console.error('[Electron] Failed to find available port:', err)
   }
 
   // Ensure user data directory exists
@@ -997,7 +567,7 @@ async function startServer(): Promise<boolean> {
 
   // Wait for the API to answer; give up immediately if the process died.
   console.log('[Electron] Waiting for server to be ready...')
-  const url = `http://localhost:${apiPort}/api/wikis`
+  const url = `http://127.0.0.1:${apiPort}/api/wikis`
   for (let attempt = 0; attempt < 120; attempt++) {
     if (exitedEarly) return false
     try {
@@ -1207,16 +777,6 @@ app.whenReady().then(async () => {
   // IPC handler for frontend to get AI service status
   ipcMain.handle('get-ai-status', () => aiStatus)
 
-  // IPC handler to save a provider's API key (encrypted at rest) and push it
-  // live to the running agent process
-  ipcMain.handle('save-provider-key', async (_event, providerId: string, apiKey: string) => {
-    saveProviderKeyEncrypted(providerId, apiKey)
-    await pushProviderKeyToAgent(providerId, apiKey)
-  })
-
-  // IPC handler to list which providers currently have a key configured
-  ipcMain.handle('get-configured-providers', () => getConfiguredProviderIds())
-
   // IPC handler to open inbox folder in Finder (for Outlook drag workaround)
   ipcMain.handle('open-inbox-folder', async (_event, wikiPath: string) => {
     // Try to find the content root and inbox
@@ -1240,6 +800,16 @@ app.whenReady().then(async () => {
     }
   })
   
+  // Pick the server's port first: the agent service is told where to send events.
+  if (!isDev) {
+    try {
+      apiPort = await findAvailablePort(3001)
+      console.log(`[Electron] Using port ${apiPort} for API server`)
+    } catch (err) {
+      console.error('[Electron] Failed to find available port:', err)
+    }
+  }
+
   // Start all services with status updates
   updateSplashStatus('Starting AI services...')
   // Nothing below runs, and no window opens, until the AI stack is fully ready.
@@ -1278,30 +848,12 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   console.log('[Electron] Shutting down services...')
   isQuitting = true
-  setupAbort?.abort() // stop any model download that is still streaming
   
   // Clean up all processes
   if (agentProcess) {
     console.log('[Electron] Stopping agent service...')
     agentProcess.kill()
     agentProcess = null
-  }
-  
-  if (chromaProcess) {
-    console.log('[Electron] Stopping ChromaDB...')
-    chromaProcess.kill()
-    chromaProcess = null
-  }
-  
-  // Stop Ollama only if this app started it. ollamaProcess is only set when we
-  // spawn it ourselves; an Ollama that was already running (a service, the
-  // Ollama app, another tool) is reused and left alone. Without this, our own
-  // Ollama is orphaned and dies later at an arbitrary moment, when it next
-  // writes to the pipe we closed.
-  if (ollamaProcess) {
-    console.log('[Electron] Stopping Ollama (started by this app)...')
-    ollamaProcess.kill()
-    ollamaProcess = null
   }
   
   if (serverProcess) {

@@ -38,6 +38,8 @@ interface PreviewResult {
   changes: PageChange[]
   affected_pages: string[]
   preview_diff: string
+  /** The agent's reply: what it did, or why it changed nothing */
+  message?: string
 }
 
 interface AIEditPanelProps {
@@ -174,12 +176,15 @@ export default function AIEditPanel({ isOpen, onClose, onApplyComplete }: AIEdit
   const [applying, setApplying] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
+  /** The agent's reply when it changed nothing (not an error: it may have refused for a reason) */
+  const [notice, setNotice] = useState<string | null>(null)
 
   const resetState = useCallback(() => {
     setPreviewResult(null)
     setSelectedSlugs(new Set())
     setError(null)
     setSuccess(null)
+    setNotice(null)
   }, [])
 
   const handleClose = useCallback(() => {
@@ -206,19 +211,16 @@ export default function AIEditPanel({ isOpen, onClose, onApplyComplete }: AIEdit
         }),
       })
 
-      if (res.status === 503) {
-        throw new Error('AI agent service is not running. Start it with `./start-ai.sh`.')
-      }
-
       if (!res.ok) {
         const data = await res.json().catch(() => ({}))
+        if (res.status === 503 && !data.error) throw new Error('The AI agent service is not running.')
         throw new Error(data.error || `Preview failed (${res.status})`)
       }
 
       const data = (await res.json()) as PreviewResult
 
       if (data.changes.length === 0) {
-        setError('No matching pages found for this instruction.')
+        setNotice(data.message?.trim() || 'The AI made no changes for this instruction.')
       } else {
         setPreviewResult(data)
         // Select all changes by default
@@ -263,9 +265,25 @@ export default function AIEditPanel({ isOpen, onClose, onApplyComplete }: AIEdit
           throw new Error(data.error || `Apply failed (${res.status})`)
         }
 
-        const data = (await res.json()) as { applied_pages: string[]; revision_count: number }
+        const data = (await res.json()) as {
+          applied_pages: string[]
+          revision_count: number
+          skipped_pages?: string[]
+        }
+        const skipped = data.skipped_pages ?? []
+        const applied = data.applied_pages.length
 
-        setSuccess(`Successfully applied ${data.applied_pages.length} changes.`)
+        if (skipped.length > 0) {
+          // Pages edited since the preview are left alone, not overwritten.
+          setSuccess(
+            `Applied ${applied} change${applied === 1 ? '' : 's'}. Skipped ${skipped.join(', ')}: ` +
+              'changed since the preview. Preview again to include them.'
+          )
+          onApplyComplete?.()
+          return
+        }
+
+        setSuccess(`Applied ${applied} change${applied === 1 ? '' : 's'}.`)
 
         // Clear state after successful apply
         setTimeout(() => {
@@ -376,6 +394,13 @@ export default function AIEditPanel({ isOpen, onClose, onApplyComplete }: AIEdit
           </div>
         )}
 
+        {notice && (
+          <div className="mx-6 mt-4 px-4 py-3 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border)] text-sm text-[var(--text-secondary)]">
+            <p className="font-medium text-[var(--text-primary)] mb-1">No pages changed</p>
+            <p className="whitespace-pre-wrap">{notice}</p>
+          </div>
+        )}
+
         {/* Changes list */}
         {previewResult && (
           <div className="flex-1 overflow-hidden flex flex-col">
@@ -403,6 +428,11 @@ export default function AIEditPanel({ isOpen, onClose, onApplyComplete }: AIEdit
 
             {/* Scrollable changes */}
             <div className="flex-1 overflow-y-auto px-6 py-4 space-y-3">
+              {previewResult.message?.trim() && (
+                <div className="px-4 py-3 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border)] text-sm text-[var(--text-secondary)] whitespace-pre-wrap">
+                  {previewResult.message.trim()}
+                </div>
+              )}
               {previewResult.changes.map((change) => (
                 <ChangeCard
                   key={change.page}
@@ -452,7 +482,7 @@ export default function AIEditPanel({ isOpen, onClose, onApplyComplete }: AIEdit
         )}
 
         {/* Empty state */}
-        {!previewResult && !previewing && !error && (
+        {!previewResult && !previewing && !error && !notice && (
           <div className="flex-1 flex flex-col items-center justify-center py-12 text-center">
             <div className="p-4 rounded-full bg-[var(--bg-elevated)] mb-4">
               <Wand2 size={32} className="text-[var(--text-muted)]" />
@@ -461,8 +491,8 @@ export default function AIEditPanel({ isOpen, onClose, onApplyComplete }: AIEdit
               Enter an instruction to preview changes
             </p>
             <p className="text-xs text-[var(--text-muted)] max-w-md">
-              The AI will find relevant pages and show you a diff of proposed changes before applying
-              them.
+              The AI follows this wiki's rules on a copy of it and shows you the changes. Nothing
+              changes in your wiki until you apply them.
             </p>
           </div>
         )}
@@ -471,7 +501,8 @@ export default function AIEditPanel({ isOpen, onClose, onApplyComplete }: AIEdit
         {previewing && (
           <div className="flex-1 flex flex-col items-center justify-center py-12">
             <Loader2 size={32} className="animate-spin text-[var(--accent)] mb-4" />
-            <p className="text-[var(--text-secondary)]">Analyzing pages and generating changes...</p>
+            <p className="text-[var(--text-secondary)]">The AI is working on a copy of the wiki...</p>
+            <p className="text-xs text-[var(--text-muted)] mt-1">This can take a few minutes.</p>
           </div>
         )}
       </div>

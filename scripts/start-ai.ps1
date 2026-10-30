@@ -1,11 +1,12 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # start-ai.ps1  —  Start the full wiki-explorer AI stack (Windows)
 #
-# Installs all prerequisites automatically, then starts:
-#   1. ChromaDB server       (port 8001)
-#   2. Ollama                (port 11434) + pulls models on first run
-#   3. Python agent service  (port 8000)
-#   4. wiki-explorer         (Express 3001 + Vite 5173)
+# Installs Node and Python dependencies, then starts (all on 127.0.0.1):
+#   1. Python agent service  (port 8000)
+#   2. wiki-explorer         (Express 3001 + Vite 5173)
+#
+# The AI work is done by an agent CLI (Kiro CLI by default), which must be
+# installed and signed in: https://kiro.dev/cli, then `kiro-cli login`.
 #
 # Usage:
 #   Right-click → "Run with PowerShell"
@@ -14,10 +15,6 @@
 # macOS/Linux users: use ./scripts/start-ai.sh instead
 # ─────────────────────────────────────────────────────────────────────────────
 #Requires -Version 5.1
-param(
-    [string]$OllamaModel     = "qwen3:8b",
-    [string]$OllamaEmbedModel = "nomic-embed-text"
-)
 
 $ErrorActionPreference = "Stop"
 # Navigate to project root (script is in scripts/)
@@ -91,7 +88,6 @@ function Stop-OurPortProcess {
     }
 }
 
-Stop-OurPortProcess 8001 'chroma'
 Stop-OurPortProcess 8000 'uvicorn|agents'
 Stop-OurPortProcess 3001 'tsx|server.index'
 Stop-OurPortProcess 5173 'vite'
@@ -145,27 +141,16 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue) -and
 $Python = if (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { 'python' }
 Write-Success "Python $(& $Python --version)"
 
-# ─── 3. Ollama ───────────────────────────────────────────────────────────────
-Write-Info "Checking Ollama..."
-if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
-    Write-Warn "Ollama not found — installing..."
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        winget install --id Ollama.Ollama --accept-package-agreements --accept-source-agreements --silent
-    } else {
-        # Direct download
-        $installer = "$env:TEMP\OllamaSetup.exe"
-        Invoke-WebRequest -Uri 'https://ollama.com/download/OllamaSetup.exe' `
-            -OutFile $installer -UseBasicParsing
-        Start-Process $installer -ArgumentList '/S' -Wait
-        Remove-Item $installer -Force -ErrorAction SilentlyContinue
-    }
-    Update-Path
-    if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
-        Write-Fail "Ollama installed but not on PATH. Restart your terminal and re-run."
-        exit 1
-    }
+# ─── 3. Agent CLI ────────────────────────────────────────────────────────────
+$KiroCli = if ($env:KIRO_CLI_PATH) { $env:KIRO_CLI_PATH } else { (Get-Command kiro-cli -ErrorAction SilentlyContinue).Source }
+if (-not $KiroCli) {
+    Write-Warn "Kiro CLI not found. Install it from https://kiro.dev/cli, then run: kiro-cli login"
+    Write-Warn "The app stays on its 'AI agent not ready' screen until then."
+} else {
+    & $KiroCli whoami *> $null
+    if ($LASTEXITCODE -ne 0) { Write-Warn "Kiro CLI is not signed in. Run: kiro-cli login" }
+    else { Write-Success "Kiro CLI signed in" }
 }
-Write-Success "Ollama ready"
 
 # ─── 4. npm install (wiki-explorer deps) ─────────────────────────────────────
 Write-Info "Installing Node.js dependencies..."
@@ -174,14 +159,13 @@ if (-not (Test-Path (Join-Path $ProjectDir 'node_modules'))) {
     npm install --silent
 }
 
-# ─── 5. Python venv + agent deps (must happen BEFORE starting ChromaDB) ──────
-# All Python packages (chromadb, uvicorn, etc.) live in the agents venv.
+# ─── 5. Python venv + agent deps ─────────────────────────────────────────────
+# All Python packages (uvicorn, etc.) live in the agents venv.
 # This avoids PEP 668 and keeps the system Python clean.
 Write-Info "Setting up Python virtual environment..."
 $VenvDir     = Join-Path $AgentsDir '.venv'
 $VenvPython  = Join-Path $VenvDir 'Scripts\python.exe'
 $VenvUvicorn = Join-Path $VenvDir 'Scripts\uvicorn.exe'
-$VenvChroma  = Join-Path $VenvDir 'Scripts\chroma.exe'
 
 if (-not (Test-Path $VenvDir)) {
     Write-Info "Creating virtual environment..."
@@ -200,69 +184,12 @@ if (-not (Test-Path $EnvFile) -and (Test-Path $EnvExample)) {
     Write-Info "Created agents\.env from .env.example"
 }
 
-# ─── 6. ChromaDB ─────────────────────────────────────────────────────────────
-if (Test-PortListening 8001) {
-    Write-Info "ChromaDB already listening on port 8001"
-} else {
-    Write-Info "Starting ChromaDB on port 8001..."
-    $chromaLog  = Join-Path $LogDir "chroma.log"
-    $chromaDb   = Join-Path $LogDir "chromadb"
-    $chromaProc = Start-Process -FilePath $VenvChroma `
-        -ArgumentList "run --host 0.0.0.0 --port 8001 --path `"$chromaDb`"" `
-        -RedirectStandardOutput $chromaLog `
-        -RedirectStandardError  "$chromaLog.err" `
-        -PassThru -NoNewWindow -WorkingDirectory $ProjectDir
-    $SpawnedProcs.Add($chromaProc)
-
-    if (-not (Wait-ForPort 8001 15 "ChromaDB")) {
-        Write-Fail "ChromaDB failed to start. Check $chromaLog"
-        Get-Content $chromaLog -ErrorAction SilentlyContinue | Select-Object -Last 10
-        Stop-AllSpawned; exit 1
-    }
-    Write-Success "ChromaDB running (PID $($chromaProc.Id))"
-}
-
-# ─── 7. Ollama ───────────────────────────────────────────────────────────────
-$ollamaRunning = Get-Process -Name "ollama" -ErrorAction SilentlyContinue
-if ($ollamaRunning) {
-    Write-Info "Ollama already running"
-} else {
-    Write-Info "Starting Ollama..."
-    $ollamaLog  = Join-Path $LogDir "ollama.log"
-    $ollamaProc = Start-Process -FilePath "ollama" `
-        -ArgumentList "serve" `
-        -RedirectStandardOutput $ollamaLog `
-        -RedirectStandardError  "$ollamaLog.err" `
-        -PassThru -NoNewWindow
-    $SpawnedProcs.Add($ollamaProc)
-
-    Start-Sleep 3
-    if ($ollamaProc.HasExited) {
-        Write-Fail "Ollama failed to start. Check $ollamaLog"
-        Stop-AllSpawned; exit 1
-    }
-    Write-Success "Ollama running (PID $($ollamaProc.Id))"
-}
-
-$OllamaModelEnv      = if ($env:OLLAMA_MODEL)       { $env:OLLAMA_MODEL }       else { $OllamaModel }
-$OllamaEmbedModelEnv = if ($env:OLLAMA_EMBED_MODEL) { $env:OLLAMA_EMBED_MODEL } else { $OllamaEmbedModel }
-
-foreach ($model in @($OllamaModelEnv, $OllamaEmbedModelEnv)) {
-    $modelList = ollama list 2>$null
-    if ($modelList -notmatch [regex]::Escape($model)) {
-        Write-Info "Pulling model: $model (first run — may take several minutes)..."
-        ollama pull $model
-        Write-Success "Model ready: $model"
-    } else {
-        Write-Info "Model already present: $model"
-    }
-}
-
-# ─── 8. Python agent service ──────────────────────────────────────────────────
+# ─── 6. Python agent service ──────────────────────────────────────────────────
 Write-Info "Starting Python agent service on port 8000..."
+# Loopback only: the service reads the wikis and runs the agent with your account.
 $agentLog  = Join-Path $LogDir "agents.log"
 $agentProc = Start-Process -FilePath $VenvUvicorn `
-    -ArgumentList "main:app --host 0.0.0.0 --port 8000 --reload" `
+    -ArgumentList "main:app --host 127.0.0.1 --port 8000 --reload" `
     -RedirectStandardOutput $agentLog `
     -RedirectStandardError  "$agentLog.err" `
     -PassThru -NoNewWindow -WorkingDirectory $AgentsDir
@@ -275,7 +202,7 @@ if (-not (Wait-ForPort 8000 20 "Agent service")) {
 }
 Write-Success "Agent service running (PID $($agentProc.Id))"
 
-# ─── 9. wiki-explorer ────────────────────────────────────────────────────────
+# ─── 7. wiki-explorer ────────────────────────────────────────────────────────
 Write-Info "Starting wiki-explorer..."
 Set-Location $ProjectDir
 $wikiProc = Start-Process -FilePath "npm" `
@@ -292,9 +219,7 @@ Write-Success "  wiki-explorer AI stack is running"
 Write-Host ""
 Write-Host "  UI            ->  http://localhost:5173"    -ForegroundColor Cyan
 Write-Host "  Express API   ->  http://localhost:3001"    -ForegroundColor Cyan
-Write-Host "  Agent service ->  http://localhost:8000/health" -ForegroundColor Cyan
-Write-Host "  ChromaDB      ->  http://localhost:8001"    -ForegroundColor Cyan
-Write-Host "  Ollama        ->  http://localhost:11434"   -ForegroundColor Cyan
+Write-Host "  Agent service ->  http://127.0.0.1:8000/health" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Logs: $LogDir" -ForegroundColor Yellow
 Write-Success "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

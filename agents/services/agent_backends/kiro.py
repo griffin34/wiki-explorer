@@ -32,6 +32,7 @@ _AUTH_MARKERS = (
 )
 _STATUS_TIMEOUT = 30
 _CLEANUP_TIMEOUT = 30
+INSTALL_URL = "https://kiro.dev/cli"
 
 AGENT_PROMPT = (
     "You maintain the personal wiki in the current folder. Follow wiki.md and the project "
@@ -209,11 +210,13 @@ class KiroBackend:
     # -- AgentBackend ---------------------------------------------------------
 
     async def status(self) -> BackendStatus:
-        if not resolve_cli_path():
+        cli = resolve_cli_path()
+        if not cli:
             return BackendStatus(
                 installed=False, signed_in=False,
                 detail="Kiro CLI is not installed.",
                 sign_in_hint="Install Kiro CLI from https://kiro.dev/cli, then sign in.",
+                install_url=INSTALL_URL,
             )
         try:
             code, out, _ = await self._exec(["whoami", "--format", "json"], Path.home(), None, _STATUS_TIMEOUT)
@@ -225,6 +228,8 @@ class KiroBackend:
             signed_in=signed_in,
             detail="Signed in to Kiro." if signed_in else "Kiro CLI is installed but not signed in.",
             sign_in_hint=None if signed_in else "kiro-cli login",
+            install_url=INSTALL_URL,
+            sign_in_command=None if signed_in else [cli, "login"],
         )
 
     def prepare(self, wiki_root: Path, rules_text: str) -> None:

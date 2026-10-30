@@ -128,19 +128,8 @@ describe('Layout', () => {
     await userEvent.click(wikisBtn)
   })
 
-  it('opens the AI Settings panel when the gear-icon button is clicked', async () => {
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        active_provider: 'ollama',
-        auto_fallback_to_ollama: true,
-        providers: {},
-        keys_configured: {},
-      }),
-    } as Response)
+  it('has no AI provider settings (the agent CLI uses the user\'s own account)', () => {
     renderWithRouter(<Layout />, { route: '/wiki/w1', path: '/wiki/:wikiId' })
-    const settingsBtn = screen.getByTitle('AI Provider Settings')
-    await userEvent.click(settingsBtn)
-    expect(screen.getByText('AI Provider Settings')).toBeInTheDocument()
+    expect(screen.queryByTitle('AI Provider Settings')).not.toBeInTheDocument()
   })
 })

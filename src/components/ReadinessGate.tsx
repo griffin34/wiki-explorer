@@ -1,15 +1,21 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { Loader2, AlertTriangle } from 'lucide-react'
+import { Loader2, AlertTriangle, LogIn, Download } from 'lucide-react'
 import { api } from '../utils/api'
 
-/** The fields of GET /api/ai/status (the agent's /health) this gate reads. */
+/** The fields of GET /api/ai/status (the agent service's /health) this gate reads. */
 interface AIHealth {
   ready?: boolean
-  ollama?: string
-  missing_models?: string[]
+  /** e.g. "Kiro CLI" */
+  backend_name?: string
+  installed?: boolean
+  signed_in?: boolean
+  detail?: string
+  /** The sign-in command as a user would type it, e.g. "kiro-cli login" */
+  sign_in_hint?: string | null
+  install_url?: string | null
 }
 
-type Phase = 'checking' | 'unreachable' | 'preparing' | 'ready' | 'skipped'
+type Phase = 'checking' | 'unreachable' | 'not-ready' | 'ready' | 'skipped'
 
 interface ReadinessGateProps {
   children: ReactNode
@@ -25,14 +31,26 @@ function Screen({ children }: { children: ReactNode }) {
   )
 }
 
+const Code = ({ children }: { children: ReactNode }) => (
+  <code className="px-1 rounded bg-[var(--bg-elevated)] text-[var(--text-primary)]">{children}</code>
+)
+
+const ClearsOnItsOwn = () => (
+  <p className="text-xs text-[var(--text-muted)]">This screen clears on its own when it's done.</p>
+)
+
 /**
- * Keeps the whole app closed until the AI services are fully available:
- * Ollama running and every required model installed. Children are not even
- * mounted while blocked, so nothing can call an unready backend.
+ * Keeps the whole app closed until the AI agent is usable: the agent service
+ * is running and its agent CLI (Kiro CLI by default) is installed and signed
+ * in. Children are not even mounted while blocked, so nothing can start an AI
+ * job that would fail.
+ *
+ * The desktop app runs the same check before opening its window, with buttons
+ * to install and sign in. This screen covers the browser (run from source).
  *
  * If the agent service is not running at all, the user may explicitly
- * continue without AI features (the documented "basic mode"). If it is
- * running but still preparing, there is no way past this screen.
+ * continue without AI features. If it is running but the agent CLI isn't
+ * ready, there is no way past this screen.
  */
 export default function ReadinessGate({ children, pollMs = 2000 }: ReadinessGateProps) {
   const [phase, setPhase] = useState<Phase>('checking')
@@ -53,14 +71,12 @@ export default function ReadinessGate({ children, pollMs = 2000 }: ReadinessGate
         } else {
           const data = (await res.json()) as AIHealth
           if (cancelled) return
-          // An agent that predates the `ready` field is treated as ready.
-          if (data.ready === false) {
-            setHealth(data)
-            setPhase('preparing')
-          } else {
+          if (data.ready === true) {
             setPhase('ready')
             return
           }
+          setHealth(data)
+          setPhase('not-ready')
         }
       } catch {
         if (cancelled) return
@@ -94,9 +110,8 @@ export default function ReadinessGate({ children, pollMs = 2000 }: ReadinessGate
         <AlertTriangle size={28} className="mx-auto text-[var(--warning,#f9e2af)]" />
         <h1 className="text-lg font-semibold text-[var(--text-primary)]">AI services are not running</h1>
         <p className="text-sm text-[var(--text-secondary)]">
-          Wiki Explorer could not reach its AI agent. Start it (for example with{' '}
-          <code className="px-1 rounded bg-[var(--bg-elevated)]">./scripts/start-ai.sh</code>) and this
-          screen will clear on its own.
+          Wiki Explorer could not reach its AI agent service. Start it (for example with{' '}
+          <Code>./scripts/start-ai.sh</Code>) and this screen will clear on its own.
         </p>
         <button
           onClick={() => setPhase('skipped')}
@@ -108,44 +123,63 @@ export default function ReadinessGate({ children, pollMs = 2000 }: ReadinessGate
     )
   }
 
-  const missing = health?.missing_models ?? []
-  const ollamaDown = health?.ollama !== undefined && health.ollama !== 'ok'
+  const name = health?.backend_name || 'the AI agent'
+
+  if (health?.installed === false) {
+    return (
+      <Screen>
+        <div role="status" aria-live="polite" className="space-y-4">
+          <Download size={28} className="mx-auto text-[var(--accent)]" />
+          <h1 className="text-lg font-semibold text-[var(--text-primary)]">Wiki Explorer needs {name}</h1>
+          <p className="text-sm text-[var(--text-secondary)]">
+            Wiki Explorer does its AI work with {name}, using your own account.{' '}
+            {health.install_url ? (
+              <>
+                Install it from{' '}
+                <a href={health.install_url} target="_blank" rel="noopener noreferrer" className="text-[var(--accent)] underline">
+                  {health.install_url}
+                </a>
+                , then sign in.
+              </>
+            ) : (
+              'Install it, then sign in.'
+            )}
+          </p>
+          <ClearsOnItsOwn />
+        </div>
+      </Screen>
+    )
+  }
+
+  if (health?.installed && health.signed_in === false) {
+    return (
+      <Screen>
+        <div role="status" aria-live="polite" className="space-y-4">
+          <LogIn size={28} className="mx-auto text-[var(--accent)]" />
+          <h1 className="text-lg font-semibold text-[var(--text-primary)]">Sign in to {name}</h1>
+          <p className="text-sm text-[var(--text-secondary)]">
+            Wiki Explorer uses your {name} account for its AI work.
+            {health.sign_in_hint && (
+              <>
+                {' '}
+                Run <Code>{health.sign_in_hint}</Code> in a terminal and follow the steps.
+              </>
+            )}
+          </p>
+          <ClearsOnItsOwn />
+        </div>
+      </Screen>
+    )
+  }
 
   return (
     <Screen>
       <div role="status" aria-live="polite" className="space-y-4">
         <Loader2 size={28} className="mx-auto animate-spin text-[var(--accent)]" />
-        <h1 className="text-lg font-semibold text-[var(--text-primary)]">Setting up AI features</h1>
-        {ollamaDown ? (
-          <p className="text-sm text-[var(--text-secondary)]">
-            Ollama is not running yet. Start Ollama and Wiki Explorer will open as soon as it is up.
-          </p>
-        ) : missing.length > 0 ? (
-          <>
-            <p className="text-sm text-[var(--text-secondary)]">
-              Waiting for these AI models to finish downloading:
-            </p>
-            <ul className="text-sm font-mono text-[var(--text-primary)]">
-              {missing.map((m) => (
-                <li key={m}>{m}</li>
-              ))}
-            </ul>
-            <p className="text-xs text-[var(--text-muted)]">
-              Not downloading? Run{' '}
-              {missing.map((m, i) => (
-                <span key={m}>
-                  {i > 0 && ', '}
-                  <code className="px-1 rounded bg-[var(--bg-elevated)]">ollama pull {m}</code>
-                </span>
-              ))}
-              .
-            </p>
-          </>
-        ) : (
-          <p className="text-sm text-[var(--text-secondary)]">
-            AI services are still starting. Wiki Explorer will open as soon as they are ready.
-          </p>
-        )}
+        <h1 className="text-lg font-semibold text-[var(--text-primary)]">Getting the AI agent ready</h1>
+        <p className="text-sm text-[var(--text-secondary)]">
+          {health?.detail || 'The AI agent is still starting. Wiki Explorer opens as soon as it is ready.'}
+        </p>
       </div>
     </Screen>
   )

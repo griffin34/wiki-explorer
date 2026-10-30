@@ -98,10 +98,21 @@ export type WsEvent =
   | { event: 'file:change'; data: { path: string; wikiId: string } }
   | { event: 'file:remove'; data: { path: string; wikiId: string } }
   | { event: 'ai:ingest:start'; data: { wikiId: string; file: string } }
-  | { event: 'ai:ingest:done'; data: { wikiId: string; file: string; chunks: number; wikiPage?: string } }
+  | {
+      event: 'ai:ingest:done'
+      data: {
+        wikiId: string
+        file: string
+        /** Where the app filed the source, e.g. raw/emails/2026-10-20-offsite.eml */
+        filedAs?: string
+        /** Wiki pages the agent created or changed (paths relative to wiki/) */
+        pages?: string[]
+        /** The summary page id, if the agent wrote one */
+        wikiPage?: string | null
+      }
+    }
   | { event: 'ai:ingest:error'; data: { wikiId: string; file: string; error: string } }
-  | { event: 'ai:wiki:created'; data: { wikiId: string; page: string; title: string } }
-  | { event: 'ai:fallback'; data: { provider: string } }
+  | { event: 'ai:wiki:created'; data: { wikiId: string; page: string; title: string; pages?: string[] } }
 
 export const PAGE_TYPE_COLORS: Record<string, string> = {
   overview: '#89b4fa',

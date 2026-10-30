@@ -39,8 +39,10 @@ class BackendStatus:
     installed: bool
     signed_in: bool
     detail: str = ""
-    sign_in_hint: Optional[str] = None
+    sign_in_hint: Optional[str] = None  # the sign-in command, as a user would type it
     version: Optional[str] = None
+    install_url: Optional[str] = None  # where to get the CLI
+    sign_in_command: Optional[list] = None  # argv the app can run in a terminal to sign in
 
     @property
     def ready(self) -> bool:

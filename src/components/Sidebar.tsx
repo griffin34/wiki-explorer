@@ -16,6 +16,7 @@ import {
   Send,
   FileText,
   Sparkles,
+  MessageCircleQuestion,
 } from 'lucide-react'
 import { useSearch, useRawFiles, useWikis } from '../hooks/useWiki'
 import { api } from '../utils/api'
@@ -495,7 +496,7 @@ function IngestSection({ wikiId, wikiPath, inboxExists, onUploaded }: { wikiId: 
   )
 }
 
-function InboxSection({ wikiId, wikiPath, files, loading, reload }: { wikiId: string; wikiPath: string; files: RawFile[]; loading: boolean; reload: () => void }) {
+function InboxSection({ wikiId, files, loading, reload }: { wikiId: string; files: RawFile[]; loading: boolean; reload: () => void }) {
   const [ingesting, setIngesting] = useState<string | null>(null) // filename being ingested
   const [ingestStatus, setIngestStatus] = useState<{ file: string; type: 'success' | 'error'; msg: string } | null>(null)
 
@@ -505,18 +506,15 @@ function InboxSection({ wikiId, wikiPath, files, loading, reload }: { wikiId: st
     setIngesting(file.name)
     setIngestStatus(null)
     try {
-      // Call the AI agent's ingest endpoint
-      const res = await fetch('http://localhost:8000/ingest', {
+      // Queue the inbox file for ADD (the server resolves it inside this wiki's inbox)
+      const res = await fetch(api('/api/ai/ingest'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          wiki_id: wikiId,
-          file_path: `${wikiPath}/raw/inbox/${file.name}`,
-        }),
+        body: JSON.stringify({ wiki_id: wikiId, file_name: file.name }),
       })
       if (!res.ok) {
         const data = await res.json().catch(() => ({}))
-        throw new Error(data.detail || `Server error: ${res.status}`)
+        throw new Error(data.error || data.detail || `Server error: ${res.status}`)
       }
       setIngestStatus({ file: file.name, type: 'success', msg: 'Queued for processing' })
       setTimeout(() => setIngestStatus(null), 3000)
@@ -662,7 +660,7 @@ export default function Sidebar({ wikiId, pages, mode = 'wiki' }: SidebarProps) 
 
       {/* Nav */}
       <div className="px-2 py-2 border-b border-[var(--border)] space-y-0.5">
-        <NavItem label="AI Search" to={`/wiki/${wikiId}/search`} icon={<Sparkles size={15} />} />
+        <NavItem label="Ask" to={`/wiki/${wikiId}/ask`} icon={<MessageCircleQuestion size={15} />} />
         {!isFolder && (
           <>
             <NavItem
@@ -687,7 +685,7 @@ export default function Sidebar({ wikiId, pages, mode = 'wiki' }: SidebarProps) 
       {/* Inbox + Add Source — wiki-only */}
       {!isFolder && (
         <>
-          <InboxSection wikiId={wikiId} wikiPath={wikiPath} files={rawFiles} loading={rawLoading} reload={reloadRaw} />
+          <InboxSection wikiId={wikiId} files={rawFiles} loading={rawLoading} reload={reloadRaw} />
           <div className="border-t border-[var(--border)] py-2">
             <p className="px-4 pb-1.5 text-xs font-semibold text-[var(--text-muted)] uppercase tracking-wider">
               Add Source

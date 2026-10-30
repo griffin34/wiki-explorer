@@ -13,15 +13,61 @@ import {
   Calendar,
   FileText,
   RefreshCw,
+  Sparkles,
 } from 'lucide-react'
 import { api } from '../utils/api'
 
+export interface DiffHunk {
+  line_start: number
+  line_end: number
+  before: string
+  after: string
+}
+
+/** One entry of GET /api/wikis/:id/pages/:page/history. */
 export interface Revision {
   id: string
   timestamp: string
-  type: 'manual' | 'ai_bulk'
+  /** agent_add = the AI added a source (ADD); ai_bulk = AI bulk edit; revert = a restore */
+  type: 'manual' | 'ai_bulk' | 'agent_add' | 'revert'
+  action?: 'create' | 'update' | 'delete'
   reason?: string
-  diff?: string
+  instruction?: string
+  revision: number
+  hunks: DiffHunk[]
+  /** False for old entries without the full page text, which can't be restored */
+  restorable: boolean
+}
+
+type Filter = 'all' | 'manual' | 'ai'
+
+const TYPE_LABELS: Record<Revision['type'], string> = {
+  manual: 'Manual edit',
+  ai_bulk: 'AI bulk edit',
+  agent_add: 'Added by AI',
+  revert: 'Restored',
+}
+
+const isAI = (r: Revision) => r.type === 'ai_bulk' || r.type === 'agent_add'
+
+/** Unified-diff text for the viewer below. */
+export function hunksToDiff(hunks: DiffHunk[]): string {
+  return hunks
+    .map((h) => {
+      const lines = [`@@ line ${h.line_start} @@`]
+      if (h.before) lines.push(...h.before.split('\n').map((l) => `-${l}`))
+      if (h.after) lines.push(...h.after.split('\n').map((l) => `+${l}`))
+      return lines.join('\n')
+    })
+    .join('\n')
+}
+
+/** What the change was for: the edit reason, the bulk-edit instruction, or the added source. */
+function describe(revision: Revision): string | undefined {
+  if (revision.type === 'agent_add' && revision.instruction?.startsWith('ADD ')) {
+    return `${revision.action === 'create' ? 'Created' : 'Updated'} from ${revision.instruction.slice(4)}`
+  }
+  return revision.reason || revision.instruction || undefined
 }
 
 interface PageHistoryProps {
@@ -98,7 +144,10 @@ function RevisionCard({
 }) {
   const [expanded, setExpanded] = useState(false)
 
-  const TypeIcon = revision.type === 'ai_bulk' ? Wand2 : User
+  const TypeIcon =
+    revision.type === 'agent_add' ? Sparkles : revision.type === 'ai_bulk' ? Wand2 : revision.type === 'revert' ? RotateCcw : User
+  const diff = hunksToDiff(revision.hunks ?? [])
+  const description = describe(revision)
 
   return (
     <div className="relative">
@@ -111,7 +160,7 @@ function RevisionCard({
         {/* Timeline dot */}
         <div
           className={`flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center ${
-            revision.type === 'ai_bulk'
+            isAI(revision)
               ? 'bg-[var(--accent-faint)] text-[var(--accent)]'
               : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
           }`}
@@ -127,7 +176,7 @@ function RevisionCard({
               <div>
                 <div className="flex items-center gap-2 mb-1">
                   <span className="text-sm font-medium text-[var(--text-primary)]">
-                    {revision.type === 'ai_bulk' ? 'AI Bulk Edit' : 'Manual Edit'}
+                    {TYPE_LABELS[revision.type] ?? revision.type}
                   </span>
                   {isFirst && (
                     <span className="px-1.5 py-0.5 text-[10px] rounded bg-[var(--accent-faint)] text-[var(--accent)] font-medium">
@@ -139,16 +188,16 @@ function RevisionCard({
                   <Calendar size={11} />
                   {formatDate(revision.timestamp)}
                 </div>
-                {revision.reason && (
+                {description && (
                   <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-                    {revision.reason}
+                    {description}
                   </p>
                 )}
               </div>
 
               {/* Actions */}
               <div className="flex items-center gap-1">
-                {revision.diff && (
+                {diff && (
                   <button
                     onClick={() => setExpanded(!expanded)}
                     className="flex items-center gap-1 px-2 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] rounded transition-colors"
@@ -158,28 +207,28 @@ function RevisionCard({
                     {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                   </button>
                 )}
-                {!isFirst && (
+                {!isFirst && revision.restorable && (
                   <button
                     onClick={onRevert}
                     disabled={reverting}
                     className="flex items-center gap-1 px-2 py-1 text-xs text-[var(--warning)] hover:bg-[var(--warning-faint)] rounded transition-colors disabled:opacity-50"
-                    title="Revert to this version"
+                    title="Restore the page to how it was right after this change"
                   >
                     {reverting ? (
                       <Loader2 size={12} className="animate-spin" />
                     ) : (
                       <RotateCcw size={12} />
                     )}
-                    Revert
+                    Restore
                   </button>
                 )}
               </div>
             </div>
 
             {/* Expanded diff */}
-            {expanded && revision.diff && (
+            {expanded && diff && (
               <div className="border-t border-[var(--border)] p-3 max-h-64 overflow-y-auto">
-                <DiffViewer diff={revision.diff} />
+                <DiffViewer diff={diff} />
               </div>
             )}
           </div>
@@ -197,7 +246,7 @@ export default function PageHistory({ slug, isOpen = true, onRevert }: PageHisto
   const [error, setError] = useState<string | null>(null)
   const [revertingId, setRevertingId] = useState<string | null>(null)
   const [revertSuccess, setRevertSuccess] = useState(false)
-  const [filter, setFilter] = useState<'all' | 'manual' | 'ai_bulk'>('all')
+  const [filter, setFilter] = useState<Filter>('all')
 
   const fetchHistory = useCallback(async () => {
     if (!wikiId || !slug) return
@@ -215,8 +264,8 @@ export default function PageHistory({ slug, isOpen = true, onRevert }: PageHisto
         throw new Error(data.error || `Failed to load history (${res.status})`)
       }
 
-      const data = (await res.json()) as { revisions: Revision[] }
-      setRevisions(data.revisions || [])
+      const data = (await res.json()) as { revisions?: Revision[] }
+      setRevisions(data.revisions ?? [])
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load history')
     } finally {
@@ -271,7 +320,8 @@ export default function PageHistory({ slug, isOpen = true, onRevert }: PageHisto
 
   const filteredRevisions = revisions.filter((r) => {
     if (filter === 'all') return true
-    return r.type === filter
+    if (filter === 'ai') return isAI(r)
+    return r.type === 'manual' || r.type === 'revert'
   })
 
   if (!isOpen) return null
@@ -297,7 +347,7 @@ export default function PageHistory({ slug, isOpen = true, onRevert }: PageHisto
 
         {/* Filter tabs */}
         <div className="flex gap-1">
-          {(['all', 'manual', 'ai_bulk'] as const).map((f) => (
+          {(['all', 'manual', 'ai'] as const).map((f) => (
             <button
               key={f}
               onClick={() => setFilter(f)}
@@ -307,7 +357,7 @@ export default function PageHistory({ slug, isOpen = true, onRevert }: PageHisto
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
               }`}
             >
-              {f === 'all' ? 'All' : f === 'manual' ? 'Manual' : 'AI Bulk'}
+              {f === 'all' ? 'All' : f === 'manual' ? 'Manual' : 'AI'}
             </button>
           ))}
         </div>
@@ -317,7 +367,7 @@ export default function PageHistory({ slug, isOpen = true, onRevert }: PageHisto
       {revertSuccess && (
         <div className="mx-4 mt-3 px-3 py-2 rounded-lg bg-[var(--success-faint)] border border-[var(--success-border)] text-[var(--success)] text-sm flex items-center gap-2">
           <Check size={14} />
-          Successfully reverted to previous version
+          Restored that version
         </div>
       )}
 
@@ -344,7 +394,7 @@ export default function PageHistory({ slug, isOpen = true, onRevert }: PageHisto
             <p className="text-sm text-[var(--text-secondary)] mb-1">No revisions found</p>
             <p className="text-xs text-[var(--text-muted)]">
               {filter !== 'all'
-                ? `No ${filter === 'manual' ? 'manual' : 'AI bulk'} edits recorded`
+                ? `No ${filter === 'manual' ? 'manual' : 'AI'} changes recorded`
                 : 'Edit this page to create the first revision'}
             </p>
           </div>

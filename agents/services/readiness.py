@@ -20,6 +20,8 @@ class Readiness:
     signed_in: bool = False
     detail: str = ""
     sign_in_hint: Optional[str] = None
+    install_url: Optional[str] = None
+    sign_in_command: Optional[tuple] = None
 
 
 CheckFn = Callable[[], Awaitable[Readiness]]

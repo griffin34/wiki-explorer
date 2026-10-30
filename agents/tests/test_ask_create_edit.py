@@ -255,7 +255,7 @@ async def test_apply_unknown_preview(wiki, tmp_path):
 @pytest.fixture
 def client(wiki, monkeypatch):
     monkeypatch.setitem(main.ingestion_agent._wiki_configs, "w1", WikiConfig(id="w1", name="Team", path=str(wiki)))
-    return TestClient(main.app, raise_server_exceptions=False)
+    return TestClient(main.app, base_url="http://localhost", raise_server_exceptions=False)
 
 
 def test_ask_route(client):

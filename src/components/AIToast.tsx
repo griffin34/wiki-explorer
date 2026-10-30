@@ -3,17 +3,18 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { X, Loader2, CheckCircle2, XCircle, FileText, Sparkles } from 'lucide-react'
 import { useWikiSocket } from '../hooks/useWiki'
 import type { WsEvent } from '../types'
-import { PROVIDER_LABELS } from './AISettingsPanel'
 
 interface Toast {
   id: string
-  type: 'processing' | 'done' | 'error' | 'wiki-created' | 'fallback'
+  type: 'processing' | 'done' | 'error' | 'wiki-created'
   wikiId: string
   file?: string
   title?: string
   page?: string
   error?: string
-  provider?: string
+  /** Where ADD filed the source, and how many pages it touched */
+  filedAs?: string
+  pageCount?: number
   ts: number
 }
 
@@ -44,7 +45,14 @@ export default function AIToast() {
         setToasts((prev) =>
           prev.map((t) =>
             t.file === e.data.file && t.type === 'processing'
-              ? { ...t, type: 'done', page: e.data.wikiPage, ts: now }
+              ? {
+                  ...t,
+                  type: 'done',
+                  page: e.data.wikiPage ?? undefined,
+                  filedAs: e.data.filedAs,
+                  pageCount: e.data.pages?.length,
+                  ts: now,
+                }
               : t
           )
         )
@@ -65,17 +73,6 @@ export default function AIToast() {
             wikiId: e.data.wikiId,
             title: e.data.title,
             page: e.data.page,
-            ts: now,
-          },
-        ])
-      } else if (e.event === 'ai:fallback') {
-        setToasts((prev) => [
-          ...prev,
-          {
-            id: `fallback-${e.data.provider}-${now}`,
-            type: 'fallback',
-            wikiId: '',
-            provider: e.data.provider,
             ts: now,
           },
         ])
@@ -114,8 +111,6 @@ export default function AIToast() {
               ? 'bg-[var(--success-faint,rgba(166,227,161,0.95))] border-[var(--success,#a6e3a1)]'
               : toast.type === 'wiki-created'
               ? 'bg-[var(--accent-faint,rgba(137,180,250,0.95))] border-[var(--accent)]'
-              : toast.type === 'fallback'
-              ? 'bg-[var(--warning-faint,rgba(249,226,175,0.95))] border-[var(--warning,#f9e2af)]'
               : 'bg-[var(--error-faint,rgba(243,139,168,0.95))] border-[var(--error,#f38ba8)]'
           }`}
         >
@@ -132,9 +127,8 @@ export default function AIToast() {
           <div className="flex-1 min-w-0">
             <p className="text-sm font-medium text-[var(--text-primary)]">
               {toast.type === 'processing' && 'Processing file...'}
-              {toast.type === 'done' && 'File processed'}
+              {toast.type === 'done' && 'Added to the wiki'}
               {toast.type === 'wiki-created' && 'Wiki page created!'}
-              {toast.type === 'fallback' && 'Switched to Ollama'}
               {toast.type === 'error' && 'Processing failed'}
             </p>
             <p className="text-xs text-[var(--text-secondary)] truncate">
@@ -153,9 +147,10 @@ export default function AIToast() {
                 </button>
               )}
               {toast.error && <span className="text-[var(--error,#f38ba8)]">{toast.error}</span>}
-              {toast.type === 'fallback' && toast.provider && (
-                <span>
-                  {PROVIDER_LABELS[toast.provider] ?? toast.provider} was unavailable — fell back to Ollama for this request.
+              {toast.type === 'done' && toast.filedAs && (
+                <span className="block truncate" title={toast.filedAs}>
+                  Filed as {toast.filedAs}
+                  {toast.pageCount ? ` · ${toast.pageCount} page${toast.pageCount === 1 ? '' : 's'} updated` : ''}
                 </span>
               )}
             </p>

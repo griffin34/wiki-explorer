@@ -23,15 +23,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Get the API server URL (dynamic port in production)
   getApiUrl: () => ipcRenderer.invoke('get-api-url'),
 
-  // Get AI service status (ollama, chroma, agent, overall)
+  // Get AI service status (agent service, agent CLI, overall)
   getAIStatus: () => ipcRenderer.invoke('get-ai-status'),
-
-  // Save a provider's API key (encrypted at rest via Electron safeStorage)
-  saveProviderKey: (providerId: string, apiKey: string) =>
-    ipcRenderer.invoke('save-provider-key', providerId, apiKey),
-
-  // List provider ids that currently have a key configured
-  getConfiguredProviders: () => ipcRenderer.invoke('get-configured-providers'),
 
   // Open inbox folder in Finder/Explorer (for Outlook drag workaround)
   openInboxFolder: (wikiPath: string) => ipcRenderer.invoke('open-inbox-folder', wikiPath),
@@ -59,12 +52,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
 // AI service status interface
 interface AIServiceStatus {
-  ollama: 'starting' | 'ready' | 'unavailable'
-  chroma: 'starting' | 'ready' | 'unavailable'
+  /** The Python agent service (runs the agent CLI jobs) */
   agent: 'starting' | 'ready' | 'unavailable'
-  overall: 'starting' | 'ready' | 'degraded' | 'unavailable'
-  activeProvider: string
-  providerConfigured: boolean
+  /** The agent CLI it uses (e.g. Kiro CLI): installed and signed in */
+  backend: 'starting' | 'ready' | 'unavailable'
+  backendName: string
+  overall: 'starting' | 'ready' | 'unavailable'
 }
 
 // Type declaration for the exposed API
@@ -75,8 +68,6 @@ declare global {
       isElectron: boolean
       getApiUrl: () => Promise<string>
       getAIStatus: () => Promise<AIServiceStatus>
-      saveProviderKey: (providerId: string, apiKey: string) => Promise<void>
-      getConfiguredProviders: () => Promise<string[]>
       invoke: (channel: string, ...args: unknown[]) => Promise<unknown>
       send: (channel: string, ...args: unknown[]) => void
       /** Open the inbox folder for a wiki in Finder/Explorer */

@@ -1,7 +1,7 @@
 import express from 'express'
 import cors from 'cors'
 import multer from 'multer'
-import { createServer } from 'http'
+import http, { createServer } from 'http'
 import { WebSocketServer, WebSocket } from 'ws'
 import chokidar from 'chokidar'
 import matter from 'gray-matter'
@@ -61,13 +61,93 @@ const VAULTS_FILE = path.join(DATA_DIR, 'vaults.json')
 const WIKI_TEMPLATE_DIR = process.env.WIKI_TEMPLATE_DIR ?? path.resolve(__dirname, '../wiki-template')
 
 // ─── Agent Service Proxy ──────────────────────────────────────────────────────
-const AGENT_URL = process.env.AGENT_SERVICE_URL ?? 'http://localhost:8000'
+const AGENT_URL = new URL(process.env.AGENT_SERVICE_URL ?? 'http://127.0.0.1:8000')
 
-async function proxyToAgent(agentPath: string, options?: RequestInit): Promise<Response> {
-  return fetch(`${AGENT_URL}${agentPath}`, {
-    ...options,
-    headers: { 'Content-Type': 'application/json', ...((options?.headers as Record<string, string>) ?? {}) },
+/** Quick calls (status, queue, registration). */
+const AGENT_SHORT_TIMEOUT_MS = 30_000
+/** Agent jobs (ASK, create, bulk edit preview) can run for many minutes; the agent
+ * service gives one run up to AGENT_TIMEOUT (15 minutes by default). */
+const AGENT_JOB_TIMEOUT_MS = 20 * 60_000
+
+const AGENT_DOWN = 'Agent service not running'
+
+interface AgentReply {
+  status: number
+  body: unknown
+}
+
+/**
+ * Call the Python agent service. Uses node:http rather than fetch, whose
+ * default 5-minute header timeout is shorter than an agent job.
+ */
+function callAgent(
+  agentPath: string,
+  options: { method?: string; body?: unknown; timeoutMs?: number } = {},
+): Promise<AgentReply> {
+  return new Promise((resolve, reject) => {
+    const payload = options.body === undefined ? undefined : JSON.stringify(options.body)
+    const req = http.request(
+      {
+        hostname: AGENT_URL.hostname,
+        port: AGENT_URL.port || 80,
+        path: agentPath,
+        method: options.method ?? 'GET',
+        headers: payload
+          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+          : {},
+        timeout: options.timeoutMs ?? AGENT_SHORT_TIMEOUT_MS,
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (c: Buffer) => chunks.push(c))
+        res.on('error', reject)
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf-8')
+          let body: unknown = {}
+          try {
+            body = text ? JSON.parse(text) : {}
+          } catch {
+            body = { error: text }
+          }
+          resolve({ status: res.statusCode ?? 502, body })
+        })
+      },
+    )
+    req.on('timeout', () => req.destroy(new Error('The AI agent took too long to answer.')))
+    req.on('error', reject)
+    if (payload) req.write(payload)
+    req.end()
   })
+}
+
+/** FastAPI errors carry `detail` (a string, or a list for validation errors).
+ * The UI reads `error`, so copy a readable message there. */
+function withErrorMessage(status: number, body: unknown): unknown {
+  if (status < 400 || !body || typeof body !== 'object' || 'error' in body) return body
+  const detail = (body as { detail?: unknown }).detail
+  if (typeof detail === 'string') return { ...body, error: detail }
+  if (Array.isArray(detail)) {
+    const msgs = detail.map((d) => (d && typeof d === 'object' && 'msg' in d ? String(d.msg) : String(d)))
+    return { ...body, error: `Invalid request: ${msgs.join('; ')}` }
+  }
+  return body
+}
+
+/** Forward a request to the agent service and relay its answer. */
+async function forwardToAgent(
+  res: express.Response,
+  agentPath: string,
+  options: { method?: string; body?: unknown; timeoutMs?: number } = {},
+): Promise<void> {
+  try {
+    const r = await callAgent(agentPath, options)
+    res.status(r.status).json(withErrorMessage(r.status, r.body))
+  } catch (err) {
+    const refused = (err as NodeJS.ErrnoException)?.code === 'ECONNREFUSED'
+    res
+      .status(refused ? 503 : 504)
+      .json({ error: refused ? AGENT_DOWN : err instanceof Error ? err.message : String(err) })
+  }
 }
 
 // ─── Wiki Config ──────────────────────────────────────────────────────────────
@@ -184,18 +264,34 @@ function getAllMdFiles(dir: string): string[] {
   return results
 }
 
+/** Formats the agent service saves a readable text copy for, as `<name>.<ext>.md`
+ * beside the original (agents/services/text_copies.py). */
+const TEXT_COPY_SOURCE_EXTENSIONS = new Set([
+  '.pdf', '.docx', '.doc', '.pptx', '.ppt', '.xlsx', '.xls',
+  '.odt', '.epub', '.rtf', '.eml', '.msg', '.mht', '.mhtml',
+])
+
+/** True for `report.pdf.md` (a text copy), false for `notes.md`. */
+function isTextCopy(fileName: string): boolean {
+  if (!fileName.toLowerCase().endsWith('.md')) return false
+  return TEXT_COPY_SOURCE_EXTENSIONS.has(path.extname(fileName.slice(0, -3)).toLowerCase())
+}
+
+/** Every source file under raw/ (inbox and filed folders), without text copies
+ * or hidden files. */
 function getAllRawFiles(v: WikiConfig): string[] {
   const results: string[] = []
-  for (const dir of [inboxDir(v), rawDir(v)]) {
-    if (!dir || !fs.existsSync(dir)) continue
+  const root = rawDir(v)
+  if (!root || !fs.existsSync(root)) return results
+  const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isFile() && !entry.name.startsWith('.')) {
-        const p = path.join(dir, entry.name)
-        /* v8 ignore next */
-        if (!results.includes(p)) results.push(p)
-      }
+      if (entry.name.startsWith('.')) continue
+      const p = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(p)
+      else if (entry.isFile() && !isTextCopy(entry.name)) results.push(p)
     }
   }
+  walk(root)
   return results
 }
 
@@ -230,8 +326,41 @@ function wikiStats(v: WikiConfig) {
 
 // ─── Express App ──────────────────────────────────────────────────────────────
 
+const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3001
+
+// ─── Local-only access ────────────────────────────────────────────────────────
+// The server listens on loopback only (see httpServer.listen below). Web pages
+// open in the user's browser can still reach loopback, so requests must also
+// name a loopback host (blocks DNS rebinding) and come from the app's own pages
+// (blocks other sites from reading the wikis or starting AI jobs).
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+const VITE_DEV_PORT = 5173
+
+const ALLOWED_ORIGINS = new Set(
+  [PORT, VITE_DEV_PORT].flatMap((p) => [`http://localhost:${p}`, `http://127.0.0.1:${p}`])
+)
+
+/** True for a Host header naming a loopback address (any port). */
+function isLoopbackHost(host: string | undefined): boolean {
+  if (!host) return false
+  const name = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]
+  return LOOPBACK_HOSTS.has(name.toLowerCase())
+}
+
+/** Requests without an Origin header (curl, the agent service, Electron's main
+ * process) are allowed; browsers send one on cross-site requests. */
+function isAllowedOrigin(origin: string | undefined): boolean {
+  return origin === undefined || ALLOWED_ORIGINS.has(origin)
+}
+
 const app = express()
-app.use(cors())
+app.use((req, res, next) => {
+  if (!isLoopbackHost(req.headers.host)) return res.status(403).json({ error: 'Forbidden host' })
+  if (!isAllowedOrigin(req.headers.origin)) return res.status(403).json({ error: 'Forbidden origin' })
+  next()
+})
+app.use(cors({ origin: [...ALLOWED_ORIGINS] }))
 app.use(express.json())
 
 // ─── IDE Detection & Launch ───────────────────────────────────────────────────
@@ -509,16 +638,16 @@ app.post('/api/wikis', (req, res) => {
 
   res.json({ ...wiki, stats: wikiStats(wiki) })
   // Notify agent service (fire-and-forget — agent may not be running)
-  proxyToAgent(`/wikis/${wiki.id}/watch`, {
+  callAgent(`/wikis/${wiki.id}/watch`, {
     method: 'POST',
-    body: JSON.stringify({ id: wiki.id, name: wiki.name, path: absPath, color: wiki.color ?? '#89b4fa', createdAt: wiki.createdAt }),
+    body: { id: wiki.id, name: wiki.name, path: absPath, color: wiki.color ?? '#89b4fa', createdAt: wiki.createdAt },
   }).catch(() => { /* agent not running */ })
 })
 
 app.delete('/api/wikis/:id', (req, res) => {
   const wikis = loadWikis().filter((v) => v.id !== req.params.id)
   saveWikis(wikis)
-  proxyToAgent(`/wikis/${req.params.id}`, { method: 'DELETE' }).catch(() => { /* agent not running */ })
+  callAgent(`/wikis/${req.params.id}`, { method: 'DELETE' }).catch(() => { /* agent not running */ })
   res.json({ ok: true })
 })
 
@@ -605,22 +734,35 @@ app.get('/api/wikis/:id/wiki/*', (req, res) => {
 
 // ─── Page Editing & History ───────────────────────────────────────────────────
 
+interface DiffHunk {
+  line_start: number
+  line_end: number
+  before: string
+  after: string
+}
+
+/** One page's change in a history entry. The agent service writes the same
+ * format (agents/services/page_history.py). */
+interface PageChangeRecord {
+  page: string
+  action?: 'create' | 'update' | 'delete'
+  revision: number
+  hunks: DiffHunk[]
+  /** The page's full file text before and after the change. Older manual
+   * entries don't have them, so they can't be restored. */
+  before_content?: string | null
+  after_content?: string | null
+}
+
+/** A `wiki/.changelog/YYYY-MM-DD.json` entry. `agent_add` entries come from
+ * ADD, `ai_bulk` from the bulk AI edit. */
 interface ChangelogEntry {
   id: string
   timestamp: string
-  type: 'manual' | 'ai_bulk' | 'revert'
+  type: 'manual' | 'ai_bulk' | 'agent_add' | 'revert'
   instruction?: string
   reason?: string
-  changes: Array<{
-    page: string
-    revision: number
-    hunks: Array<{
-      line_start: number
-      line_end: number
-      before: string
-      after: string
-    }>
-  }>
+  changes: PageChangeRecord[]
   affected_pages: string[]
   user: string
 }
@@ -655,305 +797,278 @@ function saveChangelogFile(filePath: string, entries: ChangelogEntry[]): void {
   fs.writeFileSync(filePath, JSON.stringify(entries, null, 2), 'utf-8')
 }
 
-function computeDiffHunks(before: string, after: string): Array<{ line_start: number; line_end: number; before: string; after: string }> {
-  // Simple diff: compare line by line and collect contiguous blocks of changes
-  const beforeLines = before.split('\n')
-  const afterLines = after.split('\n')
-  const hunks: Array<{ line_start: number; line_end: number; before: string; after: string }> = []
-  
-  const maxLen = Math.max(beforeLines.length, afterLines.length)
-  let i = 0
-  
-  while (i < maxLen) {
-    // Skip matching lines
-    const beforeLine = i < beforeLines.length ? beforeLines[i] : undefined
-    const afterLine = i < afterLines.length ? afterLines[i] : undefined
-    
-    if (beforeLine === afterLine) {
-      i++
-      continue
-    }
-    
-    // Found a difference, collect the hunk
-    const hunkStart = i
-    const beforeHunk: string[] = []
-    const afterHunk: string[] = []
-    
-    // Collect differing lines until we find matching lines again
-    while (i < maxLen) {
-      const bLine = i < beforeLines.length ? beforeLines[i] : undefined
-      const aLine = i < afterLines.length ? afterLines[i] : undefined
-      
-      if (bLine === aLine) break
-      
-      if (bLine !== undefined) beforeHunk.push(bLine)
-      if (aLine !== undefined) afterHunk.push(aLine)
-      i++
-    }
-    
-    if (beforeHunk.length > 0 || afterHunk.length > 0) {
-      hunks.push({
-        line_start: hunkStart + 1,
-        line_end: hunkStart + Math.max(beforeHunk.length, afterHunk.length),
-        before: beforeHunk.join('\n'),
-        after: afterHunk.join('\n'),
-      })
+/** Every history entry, newest day first; within a day, in recorded order. */
+function loadAllChangelogEntries(v: WikiConfig): ChangelogEntry[][] {
+  const dir = getChangelogDir(v)
+  if (!fs.existsSync(dir)) return []
+  return fs.readdirSync(dir)
+    .filter((f) => f.endsWith('.json') && f !== 'index.json')
+    .sort((a, b) => b.localeCompare(a))
+    .map((f) => loadChangelogFile(path.join(dir, f)))
+}
+
+/**
+ * Changed line ranges between two texts, numbered from 1 in `before`. Matches
+ * the agent service's difflib hunks. Uses a longest-common-subsequence table,
+ * which is fine for wiki pages; very large pages fall back to one hunk.
+ */
+function computeDiffHunks(before: string, after: string): DiffHunk[] {
+  const a = before === '' ? [] : before.split('\n')
+  const b = after === '' ? [] : after.split('\n')
+  const hunks: DiffHunk[] = []
+  const push = (i1: number, i2: number, j1: number, j2: number) => {
+    if (i1 === i2 && j1 === j2) return
+    hunks.push({
+      line_start: i1 + 1,
+      line_end: Math.max(i2, i1 + 1),
+      before: a.slice(i1, i2).join('\n'),
+      after: b.slice(j1, j2).join('\n'),
+    })
+  }
+  if (a.length * b.length > 4_000_000) {
+    if (before !== after) push(0, a.length, 0, b.length)
+    return hunks
+  }
+  // lcs[i][j] = length of the LCS of a[i:] and b[j:]
+  const lcs: Uint32Array[] = Array.from({ length: a.length + 1 }, () => new Uint32Array(b.length + 1))
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1])
     }
   }
-  
+  let i = 0, j = 0, i0 = 0, j0 = 0
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      push(i0, i, j0, j)
+      i++; j++
+      i0 = i; j0 = j
+    } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+      i++
+    } else {
+      j++
+    }
+  }
+  push(i0, a.length, j0, b.length)
   return hunks
 }
 
-// Manual page edit
+// Frontmatter is edited as text, not re-serialized: parsing and writing it back
+// with gray-matter turns `created: 2026-10-29` into an ISO timestamp and
+// reformats the rest of the YAML the wiki's rules define.
+const FRONTMATTER_RE = /^---\r?\n(?:([\s\S]*?)\r?\n)?---[^\S\r\n]*(?:\r?\n|$)/
+
+/** Split a page into its frontmatter block (without the --- lines) and body.
+ * The body matches what gray-matter returns as `content`. */
+function splitFrontmatter(raw: string): { frontmatter: string | null; body: string } {
+  const m = raw.match(FRONTMATTER_RE)
+  if (!m) return { frontmatter: null, body: raw }
+  return { frontmatter: m[1] ?? '', body: raw.slice(m[0].length) }
+}
+
+/** Set the template's `updated:` date, keeping every other line as it is. */
+function setUpdatedDate(frontmatter: string, today: string): string {
+  if (/^updated:.*$/m.test(frontmatter)) return frontmatter.replace(/^updated:.*$/m, `updated: ${today}`)
+  return frontmatter ? `${frontmatter}\nupdated: ${today}` : `updated: ${today}`
+}
+
+/** A page file with a new body; a page with frontmatter gets today's `updated:`. */
+function withBody(raw: string, body: string, today: string): string {
+  const { frontmatter } = splitFrontmatter(raw)
+  if (frontmatter === null) return body
+  return `---\n${setUpdatedDate(frontmatter, today)}\n---\n${body}`
+}
+
+/** The page's next revision number: one more than any recorded for it, or than
+ * a `revision:` its frontmatter carries from older versions of the app. */
+function nextRevision(v: WikiConfig, pageFile: string, currentRaw: string): number {
+  let recorded = 0
+  for (const entries of loadAllChangelogEntries(v)) {
+    for (const entry of entries) {
+      for (const c of entry.changes ?? []) {
+        if (c.page === pageFile && typeof c.revision === 'number') recorded = Math.max(recorded, c.revision)
+      }
+    }
+  }
+  let fmRevision = 0
+  try {
+    const value = Number(matter(currentRaw).data.revision)
+    if (Number.isInteger(value)) fmRevision = value
+  } catch { /* unparseable frontmatter */ }
+  return Math.max(recorded, fmRevision) + 1
+}
+
+function recordChange(v: WikiConfig, entry: ChangelogEntry): void {
+  const changelogFile = getTodayChangelogFile(v)
+  const entries = loadChangelogFile(changelogFile)
+  entries.push(entry)
+  saveChangelogFile(changelogFile, entries)
+}
+
+/** Resolve a page id from a route to its file, or null if it escapes the wiki. */
+function resolvePageFile(v: WikiConfig, rawPageId: string): { pageId: string; pageFile: string; filePath: string } | null {
+  const pageId = sanitizePageId(rawPageId)
+  const baseDir = isWikiMode(v) ? wikiDir(v) : v.path
+  const filePath = path.join(baseDir, pageId + '.md')
+  if (!pageId || !isPathWithinBase(filePath, baseDir)) return null
+  return { pageId, pageFile: pageId + '.md', filePath }
+}
+
+// Manual page edit. The body replaces the page's body; the frontmatter is kept
+// apart from its `updated:` date.
 app.put('/api/wikis/:id/pages/*', (req, res) => {
   try {
     const v = res.locals.wiki as WikiConfig
-    const rawPageId = (req.params as Record<string, string>)['0']
-    const pageId = sanitizePageId(rawPageId)
-    const baseDir = isWikiMode(v) ? wikiDir(v) : v.path
-    const filePath = path.join(baseDir, pageId + '.md')
-    
-    // Security: verify the resolved path is within the wiki directory
-    if (!isPathWithinBase(filePath, baseDir)) {
-      return res.status(400).json({ error: 'Invalid page path' })
-    }
-    
+    const page = resolvePageFile(v, (req.params as Record<string, string>)['0'])
+    if (!page) return res.status(400).json({ error: 'Invalid page path' })
+
     const { content: newContent, reason } = req.body as { content?: string; reason?: string }
     if (typeof newContent !== 'string') {
       return res.status(400).json({ error: 'content is required' })
     }
-    
-    // Read current content
-    const currentRaw = safeRead(filePath)
-    if (!currentRaw) {
+
+    const currentRaw = safeRead(page.filePath)
+    if (currentRaw === null) {
       return res.status(404).json({ error: 'Page not found' })
     }
-    
-    const { data: currentData, content: currentContent } = matter(currentRaw)
-    
-    // Update frontmatter
+
     const today = new Date().toISOString().split('T')[0]
-    const currentRevision = (currentData.revision as number) || 0
-    const newRevision = currentRevision + 1
-    
-    const newData = {
-      ...currentData,
-      revision: newRevision,
-      modified: today,
+    const newFile = withBody(currentRaw, newContent, today)
+    if (newFile === currentRaw) {
+      return res.json({ success: true, unchanged: true, updated: today })
     }
-    
-    // Build new file content
-    const newFile = matter.stringify(newContent, newData)
-    
-    // Compute diff
-    const hunks = computeDiffHunks(currentContent, newContent)
-    
-    // Create changelog entry
-    const changelogEntry: ChangelogEntry = {
+    const revision = nextRevision(v, page.pageFile, currentRaw)
+    const entry: ChangelogEntry = {
       id: `edit_${randomUUID().split('-')[0]}`,
       timestamp: new Date().toISOString(),
       type: 'manual',
       reason,
       changes: [{
-        page: pageId + '.md',
-        revision: newRevision,
-        hunks,
+        page: page.pageFile,
+        action: 'update',
+        revision,
+        hunks: computeDiffHunks(currentRaw, newFile),
+        before_content: currentRaw,
+        after_content: newFile,
       }],
-      affected_pages: [pageId + '.md'],
+      affected_pages: [page.pageFile],
       user: 'user',
     }
-    
-    // Save to changelog
-    const changelogFile = getTodayChangelogFile(v)
-    const entries = loadChangelogFile(changelogFile)
-    entries.push(changelogEntry)
-    saveChangelogFile(changelogFile, entries)
-    
-    // Write the file
-    fs.writeFileSync(filePath, newFile, 'utf-8')
-    
-    res.json({
-      success: true,
-      revision: newRevision,
-      modified: today,
-      changelogId: changelogEntry.id,
-    })
+    recordChange(v, entry)
+    fs.writeFileSync(page.filePath, newFile, 'utf-8')
+
+    res.json({ success: true, revision, updated: today, changelogId: entry.id })
   } catch (err) {
     console.error('[page-edit] error:', err)
     res.status(500).json({ error: String(err) })
   }
 })
 
-// Page revision history
+// Page revision history, newest first
 app.get('/api/wikis/:id/pages/*/history', (req, res) => {
   try {
     const v = res.locals.wiki as WikiConfig
-    const rawPageId = (req.params as Record<string, string>)['0'].replace(/\/history$/, '')
-    const pageId = sanitizePageId(rawPageId)
-    const pageFile = pageId + '.md'
+    const page = resolvePageFile(v, (req.params as Record<string, string>)['0'].replace(/\/history$/, ''))
+    if (!page) return res.status(400).json({ error: 'Invalid page path' })
     const limit = parseInt(req.query.limit as string) || 50
-    
-    const changelogDir = getChangelogDir(v)
-    if (!fs.existsSync(changelogDir)) {
-      return res.json([])
-    }
-    
-    // Read all changelog files, sorted by date descending
-    const files = fs.readdirSync(changelogDir)
-      .filter(f => f.endsWith('.json') && f !== 'index.json')
-      .sort((a, b) => b.localeCompare(a))
-    
-    const history: Array<{
+
+    const revisions: Array<{
       id: string
       timestamp: string
       type: string
+      action?: string
       reason?: string
       instruction?: string
       revision: number
-      hunks: Array<{ line_start: number; line_end: number; before: string; after: string }>
+      hunks: DiffHunk[]
+      restorable: boolean
     }> = []
-    
-    for (const file of files) {
-      if (history.length >= limit) break
-      
-      const entries = loadChangelogFile(path.join(changelogDir, file))
-      for (const entry of entries.reverse()) {
-        if (history.length >= limit) break
-        
-        const change = entry.changes.find(c => c.page === pageFile)
-        if (change) {
-          history.push({
-            id: entry.id,
-            timestamp: entry.timestamp,
-            type: entry.type,
-            reason: entry.reason,
-            instruction: entry.instruction,
-            revision: change.revision,
-            hunks: change.hunks,
-          })
-        }
+
+    for (const entries of loadAllChangelogEntries(v)) {
+      for (const entry of [...entries].reverse()) {
+        if (revisions.length >= limit) break
+        const change = (entry.changes ?? []).find((c) => c.page === page.pageFile)
+        if (!change) continue
+        revisions.push({
+          id: entry.id,
+          timestamp: entry.timestamp,
+          type: entry.type,
+          action: change.action,
+          reason: entry.reason,
+          instruction: entry.instruction,
+          revision: change.revision,
+          hunks: change.hunks ?? [],
+          restorable: typeof change.after_content === 'string',
+        })
       }
     }
-    
-    res.json(history)
+    // Several entries can share a day file, and timestamps order them exactly.
+    revisions.sort((x, y) => Date.parse(y.timestamp) - Date.parse(x.timestamp))
+
+    res.json({ revisions })
   } catch (err) {
     console.error('[page-history] error:', err)
     res.status(500).json({ error: String(err) })
   }
 })
 
-// Revert to revision
+// Restore the page to how it was right after a recorded change.
 app.post('/api/wikis/:id/pages/*/revert', (req, res) => {
   try {
     const v = res.locals.wiki as WikiConfig
-    const rawPageId = (req.params as Record<string, string>)['0'].replace(/\/revert$/, '')
-    const pageId = sanitizePageId(rawPageId)
-    const baseDir = isWikiMode(v) ? wikiDir(v) : v.path
-    const filePath = path.join(baseDir, pageId + '.md')
-    const pageFile = pageId + '.md'
-    
-    // Security: verify the resolved path is within the wiki directory
-    if (!isPathWithinBase(filePath, baseDir)) {
-      return res.status(400).json({ error: 'Invalid page path' })
+    const page = resolvePageFile(v, (req.params as Record<string, string>)['0'].replace(/\/revert$/, ''))
+    if (!page) return res.status(400).json({ error: 'Invalid page path' })
+
+    const { revision_id: revisionId } = req.body as { revision_id?: string }
+    if (typeof revisionId !== 'string' || !revisionId) {
+      return res.status(400).json({ error: 'revision_id is required' })
     }
-    
-    const { revision: targetRevision } = req.body as { revision?: number }
-    if (typeof targetRevision !== 'number') {
-      return res.status(400).json({ error: 'revision is required' })
+
+    let target: { entry: ChangelogEntry; change: PageChangeRecord } | null = null
+    for (const entries of loadAllChangelogEntries(v)) {
+      for (const entry of entries) {
+        const change = entry.id === revisionId ? (entry.changes ?? []).find((c) => c.page === page.pageFile) : undefined
+        if (change) target = { entry, change }
+      }
+      if (target) break
     }
-    
-    // Read current content
-    const currentRaw = safeRead(filePath)
-    if (!currentRaw) {
+    if (!target) {
+      return res.status(404).json({ error: `Revision ${revisionId} not found for this page` })
+    }
+    const restored = target.change.after_content
+    if (typeof restored !== 'string') {
+      return res.status(409).json({
+        error: 'This version was recorded by an older version of the app and cannot be restored exactly.',
+      })
+    }
+
+    const currentRaw = safeRead(page.filePath)
+    if (currentRaw === null) {
       return res.status(404).json({ error: 'Page not found' })
     }
-    
-    const { data: currentData, content: currentContent } = matter(currentRaw)
-    
-    // Find the target revision in changelog
-    const changelogDir = getChangelogDir(v)
-    if (!fs.existsSync(changelogDir)) {
-      return res.status(404).json({ error: 'No changelog found' })
-    }
-    
-    // Find the entry for the target revision
-    const files = fs.readdirSync(changelogDir)
-      .filter(f => f.endsWith('.json') && f !== 'index.json')
-      .sort((a, b) => b.localeCompare(a))
-    
-    let targetEntry: ChangelogEntry | null = null
-    let targetChange: ChangelogEntry['changes'][0] | null = null
-    
-    for (const file of files) {
-      const entries = loadChangelogFile(path.join(changelogDir, file))
-      for (const entry of entries) {
-        const change = entry.changes.find(c => c.page === pageFile && c.revision === targetRevision)
-        if (change) {
-          targetEntry = entry
-          targetChange = change
-          break
-        }
-      }
-      if (targetEntry) break
-    }
-    
-    if (!targetEntry || !targetChange) {
-      return res.status(404).json({ error: `Revision ${targetRevision} not found in changelog` })
-    }
-    
-    // Reconstruct the "before" state from the hunks
-    // The hunks contain the state before the target revision was applied
-    // So we use the "before" content from those hunks
-    const beforeContent = targetChange.hunks.map(h => h.before).join('\n')
-    
-    // Update frontmatter for the revert
+
     const today = new Date().toISOString().split('T')[0]
-    const currentRevision = (currentData.revision as number) || 0
-    const newRevision = currentRevision + 1
-    
-    const newData = {
-      ...currentData,
-      revision: newRevision,
-      modified: today,
-    }
-    
-    // Build new file content (restoring the before state)
-    const newFile = matter.stringify(beforeContent, newData)
-    
-    // Compute diff for the revert
-    const hunks = computeDiffHunks(currentContent, beforeContent)
-    
-    // Create changelog entry for the revert
-    const revertEntry: ChangelogEntry = {
+    const newFile = withBody(restored, splitFrontmatter(restored).body, today)
+    const revision = nextRevision(v, page.pageFile, currentRaw)
+    const entry: ChangelogEntry = {
       id: `revert_${randomUUID().split('-')[0]}`,
       timestamp: new Date().toISOString(),
       type: 'revert',
-      reason: `Reverted to revision ${targetRevision}`,
+      reason: `Restored the version from ${target.entry.timestamp.split('T')[0]} (revision ${target.change.revision})`,
       changes: [{
-        page: pageFile,
-        revision: newRevision,
-        hunks,
+        page: page.pageFile,
+        action: 'update',
+        revision,
+        hunks: computeDiffHunks(currentRaw, newFile),
+        before_content: currentRaw,
+        after_content: newFile,
       }],
-      affected_pages: [pageFile],
+      affected_pages: [page.pageFile],
       user: 'user',
     }
-    
-    // Save to changelog
-    const changelogFile = getTodayChangelogFile(v)
-    const entries = loadChangelogFile(changelogFile)
-    entries.push(revertEntry)
-    saveChangelogFile(changelogFile, entries)
-    
-    // Write the file
-    fs.writeFileSync(filePath, newFile, 'utf-8')
-    
-    res.json({
-      success: true,
-      revision: newRevision,
-      modified: today,
-      revertedTo: targetRevision,
-      changelogId: revertEntry.id,
-    })
+    recordChange(v, entry)
+    fs.writeFileSync(page.filePath, newFile, 'utf-8')
+
+    res.json({ success: true, revision, updated: today, revertedTo: revisionId, changelogId: entry.id })
   } catch (err) {
     console.error('[page-revert] error:', err)
     res.status(500).json({ error: String(err) })
@@ -1154,134 +1269,73 @@ app.post('/api/ai/notify', (req, res) => {
 
 app.get('/api/ai/status', async (_req, res) => {
   try {
-    const r = await proxyToAgent('/health')
-    res.status(r.status).json(await r.json())
+    const r = await callAgent('/health')
+    res.status(r.status).json(r.body)
   } catch {
-    res.status(503).json({ status: 'unavailable', error: 'Agent service not running' })
+    res.status(503).json({ status: 'unavailable', error: AGENT_DOWN })
   }
 })
 
-app.post('/api/ai/search', async (req, res) => {
-  try {
-    const r = await proxyToAgent('/search', { method: 'POST', body: JSON.stringify(req.body) })
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
-})
-
+// Queue an inbox file for ADD. Takes the file's name, not a path, so a request
+// can only point at a file already in this wiki's raw/inbox/.
 app.post('/api/ai/ingest', async (req, res) => {
-  try {
-    const r = await proxyToAgent('/ingest', { method: 'POST', body: JSON.stringify(req.body) })
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
+  const { wiki_id: wikiId, file_name: fileName } = req.body as { wiki_id?: string; file_name?: string }
+  const v = wikiId ? getWiki(wikiId) : undefined
+  if (!v) return res.status(404).json({ error: 'Wiki not found' })
+  const inbox = inboxDir(v)
+  if (!inbox || !fs.existsSync(inbox)) return res.status(400).json({ error: NO_INBOX_ERROR })
+  if (!fileName || fileName !== path.basename(fileName) || fileName.startsWith('.')) {
+    return res.status(400).json({ error: 'file_name must be the name of a file in raw/inbox/' })
   }
+  const filePath = path.join(inbox, fileName)
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    return res.status(404).json({ error: `${fileName} is not in raw/inbox/` })
+  }
+  await forwardToAgent(res, '/ingest', { method: 'POST', body: { wiki_id: v.id, file_path: filePath } })
 })
 
 app.get('/api/ai/queue', async (_req, res) => {
-  try {
-    const r = await proxyToAgent('/ingest/queue')
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
+  await forwardToAgent(res, '/ingest/queue')
 })
 
-app.post('/api/ai/wiki/generate', async (req, res) => {
-  try {
-    const r = await proxyToAgent('/wiki/generate', { method: 'POST', body: JSON.stringify(req.body) })
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
+// ASK: the agent answers from the wiki, citing pages.
+app.post('/api/ai/ask', async (req, res) => {
+  await forwardToAgent(res, '/ask', { method: 'POST', body: req.body, timeoutMs: AGENT_JOB_TIMEOUT_MS })
 })
 
-app.post('/api/ai/wikis/:wikiId/reindex', async (req, res) => {
-  try {
-    const includeWikiPages = req.query.include_wiki_pages !== 'false'
-    const r = await proxyToAgent(
-      `/wikis/${req.params.wikiId}/reindex?include_wiki_pages=${includeWikiPages}`,
-      { method: 'POST' }
-    )
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
+// Create a wiki: propose folders, then build it (the /create-wiki skill's steps).
+app.post('/api/ai/wiki/propose-structure', async (req, res) => {
+  await forwardToAgent(res, '/wiki/propose-structure', { method: 'POST', body: req.body, timeoutMs: AGENT_JOB_TIMEOUT_MS })
 })
 
-// AI Edit Proxy Routes
+app.post('/api/ai/wiki/setup', async (req, res) => {
+  await forwardToAgent(res, '/wiki/setup', { method: 'POST', body: req.body, timeoutMs: AGENT_JOB_TIMEOUT_MS })
+})
+
+// Bulk AI edit: preview on a scratch copy, then apply the selected pages.
 app.post('/api/ai/edit/preview', async (req, res) => {
-  try {
-    const r = await proxyToAgent('/edit/preview', { method: 'POST', body: JSON.stringify(req.body) })
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
+  await forwardToAgent(res, '/edit/preview', { method: 'POST', body: req.body, timeoutMs: AGENT_JOB_TIMEOUT_MS })
 })
 
 app.post('/api/ai/edit/apply', async (req, res) => {
-  try {
-    const r = await proxyToAgent('/edit/apply', { method: 'POST', body: JSON.stringify(req.body) })
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
+  await forwardToAgent(res, '/edit/apply', { method: 'POST', body: req.body })
 })
 
 app.get('/api/ai/edit/history', async (req, res) => {
-  try {
-    const query = new URLSearchParams(req.query as Record<string, string>).toString()
-    const r = await proxyToAgent(`/edit/history${query ? '?' + query : ''}`)
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
-})
-
-app.get('/api/ai/settings', async (_req, res) => {
-  try {
-    const r = await proxyToAgent('/settings')
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
-})
-
-app.put('/api/ai/settings', async (req, res) => {
-  try {
-    const r = await proxyToAgent('/settings', { method: 'POST', body: JSON.stringify(req.body) })
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
-})
-
-app.get('/api/ai/providers/:providerId/models', async (req, res) => {
-  try {
-    const r = await proxyToAgent(`/providers/${req.params.providerId}/models`)
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
-})
-
-app.put('/api/ai/providers/:providerId/key', async (req, res) => {
-  try {
-    const r = await proxyToAgent(`/providers/${req.params.providerId}/key`, {
-      method: 'POST',
-      body: JSON.stringify(req.body),
-    })
-    res.status(r.status).json(await r.json())
-  } catch {
-    res.status(503).json({ error: 'Agent service not running' })
-  }
+  const query = new URLSearchParams(req.query as Record<string, string>).toString()
+  await forwardToAgent(res, `/edit/history${query ? '?' + query : ''}`)
 })
 
 // ─── HTTP + WebSocket ─────────────────────────────────────────────────────────
 
 const httpServer = createServer(app)
-const wss = new WebSocketServer({ server: httpServer, path: '/ws' })
+const wss = new WebSocketServer({
+  server: httpServer,
+  path: '/ws',
+  // Same local-only rule as the HTTP routes: browsers always send Origin on a WebSocket.
+  verifyClient: ({ origin, req }: { origin: string; req: http.IncomingMessage }) =>
+    isLoopbackHost(req.headers.host) && isAllowedOrigin(origin || undefined),
+})
 const clients = new Set<WebSocket>()
 
 /* v8 ignore next 4 */
@@ -1345,10 +1399,10 @@ if (isProd && fs.existsSync(DIST_DIR)) {
 // Export for integration tests (supertest uses app directly without binding a port)
 export { app }
 
-const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3001
 /* v8 ignore start */
 if (process.env.NODE_ENV !== 'test') {
-  httpServer.listen(PORT, () => {
+  // Loopback only: the API reads and writes the user's files and has no login.
+  httpServer.listen(PORT, '127.0.0.1', () => {
     const hasBuilt = fs.existsSync(DIST_DIR)
     console.log(`\n  Wiki server →  http://localhost:${PORT}`)
     if (!isProd && !hasBuilt) {

@@ -14,7 +14,8 @@ READY = Readiness(ready=True, backend="kiro", backend_name="Kiro CLI", installed
 NOT_INSTALLED = Readiness(ready=False, backend="kiro", backend_name="Kiro CLI",
                           sign_in_hint="Install Kiro CLI from https://kiro.dev/cli, then sign in.")
 SIGNED_OUT = Readiness(ready=False, backend="kiro", backend_name="Kiro CLI", installed=True,
-                       sign_in_hint="kiro-cli login")
+                       sign_in_hint="kiro-cli login", install_url="https://kiro.dev/cli",
+                       sign_in_command=("/opt/kiro-cli", "login"))
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +125,7 @@ async def test_ingestion_queue_holds_files_as_pending_until_ready(tmp_path):
 
 @pytest.fixture
 def client():
-    return TestClient(main.app, raise_server_exceptions=False)
+    return TestClient(main.app, base_url="http://localhost", raise_server_exceptions=False)
 
 
 def _set_state(state: Readiness):
@@ -141,6 +142,8 @@ def test_health_reports_not_ready_with_the_fix(client):
     assert body["backend"] == "kiro"
     assert body["installed"] is True and body["signed_in"] is False
     assert body["sign_in_hint"] == "kiro-cli login"
+    assert body["sign_in_command"] == ["/opt/kiro-cli", "login"]
+    assert body["install_url"] == "https://kiro.dev/cli"
     assert "not signed in" in body["detail"]
 
 
@@ -178,3 +181,22 @@ def test_applying_a_previewed_edit_is_not_gated_because_it_uses_no_ai(client):
         response = client.post("/edit/apply", json={"wiki_id": "w", "edit_id": "edit_nope"})
 
     assert response.status_code == 404  # reached the handler; not 503
+
+
+# ---------------------------------------------------------------------------
+# Local-only access
+# ---------------------------------------------------------------------------
+
+@pytest.mark.real_readiness
+def test_rejects_a_non_loopback_host_header():
+    """A web page that rebinds its domain to 127.0.0.1 sends its own Host."""
+    with _set_state(READY):
+        response = TestClient(main.app, base_url="http://evil.example").get("/health")
+    assert response.status_code == 400
+
+
+@pytest.mark.real_readiness
+def test_has_no_cors_so_web_pages_cannot_call_it(client):
+    with _set_state(READY):
+        response = client.get("/health", headers={"Origin": "https://evil.example"})
+    assert "access-control-allow-origin" not in response.headers

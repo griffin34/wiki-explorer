@@ -1,6 +1,6 @@
 # Agent CLI backend: plan and status
 
-Status as of 2026-10-29. Branch `agent-cli`. Nothing is pushed.
+Status as of 2026-10-30. Branch `agent-cli`. Nothing is pushed. Phases 1 and 2 are done.
 
 ## Why
 
@@ -44,9 +44,8 @@ wiki's own rule files, exactly as it would in an IDE.
   original, never treat it as a separate source. Also fix the "exteral" typo.
 - Keep the MarkItDown converter, so the Python service stays but shrinks to
   conversion and agent orchestration.
-- Bulk AI edit (`AIEditPanel`): proposed to drop for this build and add back
-  later through the agent. The user didn't object but never confirmed. Confirm
-  before deleting it.
+- Bulk AI edit (`AIEditPanel`) is kept and runs through the agent: the
+  preview works on a scratch copy of the wiki (user confirmed).
 - 8 GB machines were declared out of scope under the Ollama plan. Moot now that
   no local model runs, but the README's system requirements need rewriting.
 - README's "Fully Local: all data stays on your machine" claim must be
@@ -95,7 +94,7 @@ CLI 2.35):
   shell, AWS or web tool that could use the credentials, but the model could
   pull them into its context. This only happens on Amazon-managed machines.
   `evals/eval_agent_sandbox_injection.py` reports it as an expected failure.
-  **Open question to the user:** look for a per-agent AIM opt-out, or accept it.
+  The user accepted this (no per-agent opt-out is pursued).
 
 ## Branches
 
@@ -104,7 +103,7 @@ CLI 2.35):
 | `main` / `origin/main` | `fb616cf` | Starting point |
 | `amazon-work` | `9ad0eb0`, `8be188e` | Instruction files synced with the code; fixes: email file types in catch-up and reindex, Magika bundled in PyInstaller, server runs on Electron's runtime (blank-window fix), Ollama readiness gate, stop the app's own Ollama on quit |
 | `kiro-provider` | `8d135cf` | Parked Kiro *generation provider* (tool-less, for the old LLM router). Obsolete under the new design, but `resolve_cli_path` and the stream parsing were reused in `agent_backends/kiro.py` |
-| `agent-cli` (current) | `a49357b` | `agents/services/agent_backends/` (base, registry, Kiro adapter), unit tests, live sandbox evals, ADD fixtures |
+| `agent-cli` (current) | `a49357b` … `77d30e4`, then phase 2 | Phase 1: agent backends, two-step ADD, text copies, history, readiness, ASK, create-wiki, bulk edit, Ollama removal. Phase 2: Electron, server and UI on the agent service; loopback-only access |
 
 This repo commits as `griffin34@gmail.com` (local git config).
 
@@ -230,7 +229,72 @@ Phase 1 is complete. Earlier to-do items, kept for reference:
    dependencies, and their tests (including the 5 `test_anthropic_provider.py`
    tests that already fail because SDK 2.3.0 rejects `httpx` clients).
 
-### Phase 2: Electron, server and UI
+### Phase 2: Electron, server and UI (done)
+
+Done (all items below the list were the plan):
+- **Electron** (`electron/main.ts`, `preload.ts`): no ChromaDB, Ollama or
+  provider keys. Startup waits for the agent service, then for
+  `backend.status()`. Dialogs: not installed → Retry / Open download page /
+  Quit; signed out → Sign in (opens Terminal with a `.command` file running
+  `sign_in_command`, then polls for up to 10 minutes) / Retry / Quit. An older
+  agent service already on port 8000 is reported, not used. The server's port
+  is picked before the agent starts, and the agent gets `EXPRESS_URL` so its
+  progress events reach that port. `/health` gained `install_url` and
+  `sign_in_command`.
+- **Server** (`server/index.ts`):
+  - Removed the proxies for `/search`, `/wiki/generate`, reindex, settings and
+    provider routes. Added `POST /api/ai/ask`, `/api/ai/wiki/propose-structure`
+    and `/api/ai/wiki/setup`. Agent calls use `node:http` with a 20-minute
+    timeout for jobs (fetch's default 5-minute header timeout is too short), and
+    a FastAPI `detail` is copied into `error` for the UI.
+  - `POST /api/ai/ingest` takes `{wiki_id, file_name}` and resolves the file in
+    that wiki's `raw/inbox/` itself, so the browser can't point ADD at an
+    arbitrary path.
+  - `GET /raw` (and `sourceCount`) now walks all of `raw/`, so filed sources in
+    `raw/<folder>/` show, and hides the `.<ext>.md` text copies.
+  - History: `GET /pages/*/history` returns `{revisions}` with `hunks`,
+    `action` and `restorable`. Manual edits and restores record
+    `before_content`/`after_content` (full file text) and LCS-based hunks.
+    `POST /pages/*/revert` takes `{revision_id}` and restores that change's
+    `after_content` exactly; entries without it get 409. Manual edits now set
+    the template's `updated:` date by editing the frontmatter as text (no more
+    `revision:`/`modified:`, and gray-matter no longer rewrites
+    `created: 2026-10-20` as a timestamp). Revision numbers come from the
+    changelog, as in the agent service.
+- **Local-only access** (found while editing, fixed under the security rules):
+  the server and agent service both listened on all interfaces with no auth,
+  and both allowed any CORS origin. Now:
+  - Server: listens on `127.0.0.1`; rejects a non-loopback `Host` (DNS
+    rebinding) and any `Origin` other than its own port or the Vite dev server;
+    CORS only for those origins; the WebSocket applies the same check.
+  - Agent service: listens on `127.0.0.1`; no CORS (the browser no longer calls
+    it); `TrustedHostMiddleware` for `localhost`/`127.0.0.1`.
+  - `scripts/start-ai.sh` / `.ps1`: no ChromaDB or Ollama; uvicorn on
+    `127.0.0.1`; warn if Kiro CLI is missing or signed out.
+  - Verified live with `lsof` (both `127.0.0.1` only) and curl (foreign Origin
+    403, rebinding Host 403/400, no CORS header from the agent).
+- **UI**:
+  - AI Search became **Ask** (`AskView.tsx`, route `ask`): the answer renders
+    as markdown without raw HTML, `[[links]]` resolve to the cited pages, and the
+    cited pages are listed.
+  - `AISettingsPanel` and its button and tests are gone.
+  - `CreateWikiWizard` and the inbox "Ingest" button go through the server; the
+    wizard passes the proposal's `summary` to setup.
+  - `ReadinessGate`: install link, sign-in command, or the agent's `detail`.
+  - `IngestStatus` / `AIToast`: `ready`-based status with the reason when
+    offline, "Filed as raw/...", page counts; no `ai:fallback`.
+  - `AIEditPanel`: shows the agent's `message` (also when nothing changed, as a
+    notice rather than an error) and `skipped_pages`.
+  - `PageHistory`: reads `{revisions}`, renders hunks, knows `agent_add` and
+    `revert`, and shows Restore only for restorable older versions.
+- Tests: Python 118 pass; Vitest 299 pass, 1 known failure
+  (`useWiki.test.ts`). New: server tests for local-only access, filed sources,
+  history/revert and the AI proxies (against a fake agent service);
+  `AskView.test.tsx`, `PageHistory.test.tsx`. `Sidebar.test.tsx` prints
+  connection-refused noise from IngestStatus's status call; it predates this
+  branch.
+
+The original phase 2 plan:
 
 - `electron/main.ts`: drop ChromaDB and Ollama install/start/stop, model pulls,
   provider-key storage and `KIRO`/`ANTHROPIC`/... env injection. The readiness
@@ -264,8 +328,7 @@ Phase 1 is complete. Earlier to-do items, kept for reference:
   `SKILL.md` (×3) also installs `.kiro/steering/wiki.md`.
 - UI follows the template's format. `WikiPage.tsx` must handle `sources` as a
   list, not a number. `GraphView.tsx` must show free-form types, not only
-  `ALL_TYPES`. Manual edits write `updated:` instead of
-  `revision:`/`modified:`.
+  `ALL_TYPES`. (Manual edits writing `updated:` was done in phase 2.)
 - Docs: README (Kiro CLI plus subscription as requirements; no Ollama or model
   downloads; reword "Fully Local"; system requirements), `docs/USER-GUIDE.md`,
   `docs/TECHNICAL.md`, `docs/API.md`, `docs/ai-agents-design.md`, and the three

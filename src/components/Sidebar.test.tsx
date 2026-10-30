@@ -433,7 +433,7 @@ describe('InboxSection', () => {
     expect(screen.getByText(/inbox/i)).toBeInTheDocument()
   })
 
-  it('calls AI agent API when ingest button is clicked', async () => {
+  it('queues the inbox file through the server when ingest is clicked', async () => {
     vi.mocked(useRawFiles).mockReturnValue({
       ...defaultRawFiles,
       files: [{ name: 'source.pdf', path: 'inbox/source.pdf', size: 2048, modified: '' }],
@@ -448,10 +448,11 @@ describe('InboxSection', () => {
     await userEvent.click(ingestBtn)
     
     expect(fetchSpy).toHaveBeenCalledWith(
-      'http://localhost:8000/ingest',
+      expect.stringMatching(/\/api\/ai\/ingest$/),
       expect.objectContaining({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wiki_id: 'w1', file_name: 'source.pdf' }),
       })
     )
     fetchSpy.mockRestore()

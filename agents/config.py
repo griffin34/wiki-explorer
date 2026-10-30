@@ -13,7 +13,7 @@ class Settings(BaseSettings):
 
     # Agent service
     agent_port: int = 8000
-    express_url: str = "http://localhost:3001"
+    express_url: str = "http://127.0.0.1:3001"  # Electron sets EXPRESS_URL to the port it picked
 
     # Agent CLI that does the AI work, run headlessly in the wiki folder
     # (services/agent_backends/). Env: AGENT_BACKEND, AGENT_TIMEOUT, ...

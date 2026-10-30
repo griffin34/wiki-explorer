@@ -29,6 +29,8 @@ class HealthStatus(BaseModel):
     signed_in: bool = False
     detail: str = ""  # human-readable status or the reason it isn't ready
     sign_in_hint: Optional[str] = None  # e.g. "kiro-cli login"
+    install_url: Optional[str] = None  # where to get the agent CLI
+    sign_in_command: Optional[list[str]] = None  # argv the desktop app runs in a terminal to sign in
     watchers: int = 0
     wikis: int = 0
 

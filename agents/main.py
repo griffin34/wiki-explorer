@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 
 from agents.ask import AskAgent
@@ -81,6 +81,8 @@ async def _check_readiness() -> Readiness:
         signed_in=status.signed_in,
         detail=status.detail,
         sign_in_hint=status.sign_in_hint,
+        install_url=status.install_url,
+        sign_in_command=tuple(status.sign_in_command) if status.sign_in_command else None,
     )
 
 
@@ -115,12 +117,10 @@ async def lifespan(app: FastAPI):
 # ---------------------------------------------------------------------------
 
 app = FastAPI(title="wiki-explorer agent service", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Only the app's own server and Electron call this service, over loopback. No
+# CORS, so web pages can't call it, and a loopback Host is required, which
+# blocks DNS rebinding.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
 
 # Agent CLI failures become actionable HTTP errors instead of generic 500s.
@@ -150,6 +150,8 @@ async def get_health() -> HealthStatus:
         signed_in=state.signed_in,
         detail=state.detail if state.ready else not_ready_message(state),
         sign_in_hint=state.sign_in_hint,
+        install_url=state.install_url,
+        sign_in_command=list(state.sign_in_command) if state.sign_in_command else None,
         watchers=len(ingestion_agent._watchers),
         wikis=len(ingestion_agent._wiki_configs),
     )
@@ -355,4 +357,5 @@ async def get_edit_history(
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=settings.agent_port, reload=False)
+    # Loopback only: the service reads the wikis and runs the agent with the user's account.
+    uvicorn.run(app, host="127.0.0.1", port=settings.agent_port, reload=False)

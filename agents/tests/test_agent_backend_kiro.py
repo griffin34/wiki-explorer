@@ -237,6 +237,8 @@ async def test_status_not_signed_in_offers_the_login_command(tmp_path, monkeypat
 
     assert status.installed and not status.signed_in
     assert status.sign_in_hint == "kiro-cli login"
+    assert status.sign_in_command == [str(tmp_path / "fake-kiro-cli"), "login"]  # full path, for a GUI app
+    assert status.install_url == "https://kiro.dev/cli"
 
 
 async def test_status_not_installed(tmp_path, monkeypatch):
