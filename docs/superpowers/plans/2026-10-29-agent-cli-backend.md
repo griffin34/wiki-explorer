@@ -1,6 +1,6 @@
 # Agent CLI backend: plan and status
 
-Status as of 2026-10-30. Branch `agent-cli`. Nothing is pushed. Phases 1 and 2 are done.
+Status as of 2026-10-30. Branch `agent-cli`. Nothing is pushed. Phases 1 to 3 are done.
 
 ## Why
 
@@ -322,7 +322,55 @@ The original phase 2 plan:
   `hunks.before` only, which drops every unchanged line. Use `before_content`
   when present (agent entries have it), and have manual edits record it too.
 
-### Phase 3: template, page format, docs
+### Phase 3: template, page format, docs (done)
+
+Done:
+- **Template** (`second-prompt.md`): the text-copy rule (read the
+  `<name>.<ext>.md` copy, cite the original, keep the two together); the log
+  format (`## [YYYY-MM-DD] operation | Title`, operation init/add/ask/tidy/edit,
+  oldest first) and an `init` first entry; the instruction-file list now names
+  `.cursor/rules/wiki-assistant.mdc` and `.kiro/steering/wiki.md`; typos fixed
+  ("exteral", "everyhting", a missing line break before "What the LLM Should
+  NOT Do"). The no-external-services rule now says what it means, in the user's
+  terms: "(no uploads, web searches or other web tools; the AI model you run on
+  is fine)".
+- **Skill** (`SKILL.md` ×3, still identical): step 3 installs four rule files,
+  adding `.kiro/steering/wiki.md` with `inclusion: always`, as the app does.
+- **UI follows the template**: `PageType` is free-form with a stable
+  `typeColor()`; `GraphView` builds its filter from the wiki's own types;
+  `WikiPage` counts `sources` lists (tooltip lists the paths); the server's page
+  list counts lists too; `LogView` knows add/ask/tidy. (Manual edits writing
+  `updated:` was done in phase 2.)
+- **Build scripts** (moved up from phase 4): `build-app.sh` picks Python 3.10+
+  (installs `python@3.12` with Homebrew on macOS) and recreates an older venv,
+  notes whether Kiro CLI is found, and no longer builds the agent twice;
+  `start-ai.sh` picks Python 3.10+ too; `build-agent.ps1` drops chromadb and
+  collects magika; `build-app.ps1` drops Ollama and checks Python 3.10+; the
+  release workflow no longer installs Ollama.
+- **Docs**: README, USER-GUIDE, TECHNICAL, API, CONTRIBUTING,
+  electron-packaging and `ai-agents-design.md` (rewritten for the agent CLI
+  design, 379 lines) describe the current code; the three instruction files
+  are rewritten and identical apart from front matter. The doc rewrites were
+  done by sub-agents checking claims against the code.
+- Small fixes the doc review found: `AIToast` read a route param that doesn't
+  exist outside `<Routes>` (its "View wiki page" link never showed);
+  `/ingest` now refuses files ADD can't process (e.g. images from the Ingest
+  button); restoring a change that deleted a page says so instead of blaming an
+  old app version; stale comments in `conftest.py`, `kiro.py`, `config.py`,
+  `bulk_edit.py`.
+
+Found but not fixed (pre-existing, outside this change):
+- File → "Add Wiki…" (Cmd+O) clicks a `[data-add-wiki]` element nothing has.
+- Folder mode's sidebar says "read-only", but its Edit tab saves.
+- The server's chokidar watchers are set up once at startup, so wikis added
+  later (including ones the wizard creates) send no `file:*` events until a
+  restart; nested content roots get none either.
+- Bulk-edit previews ignore pages the agent deleted in the scratch copy.
+- `pytest` and `pytest-asyncio` aren't in `agents/requirements.txt`.
+- The old app left `~/Library/Application Support/wiki-explorer-ui/data/chroma/`
+  behind (ask the user in phase 4, with the Ollama models).
+
+The original phase 3 plan:
 
 - `second-prompt.md`: add the text-copy rule and fix the typo. The create-wiki
   `SKILL.md` (×3) also installs `.kiro/steering/wiki.md`.
@@ -342,9 +390,8 @@ The original phase 2 plan:
   branch.
 - Turn `tmp/add-probe/kiro_call.py` and the grading prompt into a repeatable
   `agents/evals/eval_add_agent.py` (`--live`, per backend).
-- `scripts/build-agent.sh`: drop chromadb from the hidden imports and keep
-  `--collect-all magika`. `build-app.sh` checks only that `python3` exists, not
-  that it's 3.10 or newer.
+- (Done in phase 3: the build scripts no longer use chromadb or Ollama and
+  require Python 3.10+.)
 - Rebuild (`CSC_IDENTITY_AUTO_DISCOVERY=false npm run electron:build:full -- --mac`),
   launch, check ADD/ASK/create end to end on a throwaway wiki, then delete
   `tmp/add-probe/`.

@@ -67,15 +67,10 @@ pyinstaller `
     --hidden-import httptools `
     --hidden-import uvloop `
     --hidden-import watchfiles `
-    --hidden-import chromadb `
-    --hidden-import chromadb.config `
-    --hidden-import chromadb.api `
-    --hidden-import chromadb.api.client `
     --hidden-import onnxruntime `
-    --hidden-import tokenizers `
     --hidden-import markitdown `
-    --collect-all chromadb `
     --collect-all markitdown `
+    --collect-all magika `
     --collect-all onnxruntime `
     main.py
 

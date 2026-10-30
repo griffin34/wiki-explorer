@@ -16,10 +16,10 @@ if str(AGENTS_DIR) not in sys.path:
 
 @pytest.fixture(autouse=True)
 def _ai_services_ready(request):
-    """Model-backed routes are gated on Ollama + models being available.
+    """AI routes are gated on the agent CLI being installed and signed in.
 
-    Most tests exercise those routes with mocked agents and no Ollama, so treat
-    the AI services as ready for them. Tests of the gate itself opt out with
+    Most tests exercise those routes with a fake backend and no CLI, so treat
+    the agent as ready for them. Tests of the gate itself opt out with
     @pytest.mark.real_readiness.
     """
     main = sys.modules.get("main")  # only if the test module imported it

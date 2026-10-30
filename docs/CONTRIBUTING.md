@@ -6,7 +6,17 @@ This guide covers development setup and contribution workflow.
 
 ### Prerequisites
 
-**Git** is required to clone the repository. Everything else (Node.js, Python, Ollama) is auto-installed by the startup scripts.
+- **Git**, to clone the repository.
+- **Python 3.10 or newer.** The Python that comes with macOS is 3.9, so install
+  a newer one (for example `brew install python@3.12`).
+- **Kiro CLI**, installed and signed in, for the AI features:
+  [kiro.dev/cli](https://kiro.dev/cli), then `kiro-cli login`. Without it the
+  app stays on its readiness screen. The AI features use your own Kiro account
+  and spend its credits.
+
+The startup script installs Node.js if it's missing, and Python if there is
+none at all (Homebrew on macOS, the package manager on Linux). If the only
+Python is older than 3.10, it stops with a hint.
 
 ```bash
 # macOS
@@ -23,20 +33,23 @@ winget install Git.Git
 git clone https://github.com/griffin34/wiki-explorer.git
 cd wiki-explorer
 
-# Start development (auto-installs all dependencies)
+# Start development (installs dependencies, then starts everything)
 ./run
 ```
 
-The `./run` script automatically:
-- Installs Node.js, Python, Ollama if missing
-- Pulls required Ollama models
-- Sets up Python virtual environment
-- Installs all dependencies
-- Starts all services
+The `./run` script runs `scripts/start-ai.sh`, which:
+- Installs Node.js if it's missing, and finds Python 3.10 or newer
+- Checks that Kiro CLI is installed and signed in (it only warns)
+- Runs `npm install` if `node_modules/` is missing
+- Creates the Python virtual environment in `agents/.venv` and installs
+  `agents/requirements.txt`
+- Starts all services, with logs in `.ai-logs/`
+
+There are no AI models to download.
 
 ### Running in Development Mode
 
-**Full stack with AI services** (recommended):
+**Full stack with AI** (recommended):
 ```bash
 ./run
 # or
@@ -44,18 +57,29 @@ The `./run` script automatically:
 ```
 
 This starts:
-- ChromaDB server (port 8001)
-- Ollama (port 11434)
-- Python agent service (port 8000)
-- Express server (port 3001)
-- Vite dev server (port 5173)
+- Python agent service (`127.0.0.1:8000`, with `--reload`)
+- Express server (`127.0.0.1:3001`)
+- Vite dev server (port 5173). Open http://localhost:5173.
 
-**Frontend only** (without AI features):
+**Without AI** (browse and edit only):
 ```bash
+./scripts/start.sh   # installs npm dependencies and opens the browser
+# or
 npm run dev
 ```
 
-This starts the Express server and Vite dev server.
+This starts the Express server and the Vite dev server. The app shows "AI
+services are not running" with a **Continue without AI features** button.
+
+**Desktop window:**
+```bash
+npm run electron:dev
+```
+
+This starts the server, Vite and an Electron window. Electron starts the agent
+service from `agents/.venv` unless one is already running on port 8000. Set
+`WIKI_SKIP_AI_GATE=1` to open the window without the agent service, for UI
+work.
 
 ## Project Structure Overview
 
@@ -68,16 +92,21 @@ wiki-explorer/
 │   └── utils/        # Utility functions
 ├── server/           # Express backend (TypeScript)
 │   └── index.ts      # API endpoints + WebSocket file watcher
-├── agents/           # Python AI services
-│   ├── agents/       # Ingestion, search, wiki agents
+├── agents/           # Python agent service (FastAPI)
+│   ├── agents/       # ADD (ingestion), ASK, create-wiki, bulk edit
 │   ├── models/       # Pydantic schemas
-│   └── services/     # ChromaDB, Ollama, markitdown services
+│   ├── services/     # Agent CLI backends, text copies, page history, readiness, MarkItDown
+│   ├── tests/        # pytest unit tests
+│   └── evals/        # Live checks against the real agent CLI
 ├── electron/         # Electron desktop app
 │   ├── main.ts       # Main process
 │   └── preload.ts    # Preload script
-├── wiki-template/    # Template copied for new wikis
+├── scripts/          # Build and run scripts
+├── wiki-template/    # Prompts and rule files for new wikis
 └── data/             # Runtime data (vaults.json)
 ```
+
+See [TECHNICAL.md](TECHNICAL.md) for the architecture.
 
 ## Development Workflow
 
@@ -93,6 +122,8 @@ wiki-explorer/
 3. **Run tests** before committing:
    ```bash
    npm test
+   npx tsc -b
+   cd agents && .venv/bin/python -m pytest tests -q -p no:cacheprovider
    ```
 
 4. **Build to verify** changes work:
@@ -158,7 +189,8 @@ chore: update vite to v5.2
    - Why the changes are needed
    - Any breaking changes or migration steps
 
-3. **Ensure all tests pass** — CI will run `npm test`.
+3. **Ensure all tests pass.** There is no CI test workflow (the only workflow
+   builds release artifacts), so run the tests locally.
 
 4. **Request review** from a maintainer.
 
@@ -192,7 +224,7 @@ chore: update vite to v5.2
 ### Running Tests
 
 ```bash
-# Run all tests once
+# Frontend and server: run all tests once
 npm test
 
 # Run tests in watch mode
@@ -200,7 +232,28 @@ npm run test:watch
 
 # Run tests with coverage
 npm run test:coverage
+
+# Type-check the frontend
+npx tsc -b
+
+# Agent service (needs pytest and pytest-asyncio in agents/.venv;
+# they aren't in requirements.txt)
+cd agents
+.venv/bin/python -m pytest tests -q -p no:cacheprovider
 ```
+
+The Python tests use a fake agent CLI (`agents/tests/fakes.py`), so they don't
+need Kiro CLI.
+
+**Live evals** run the real agent CLI. They need it installed and signed in,
+and they spend credits, so they only run with `--live`:
+
+```bash
+cd agents
+.venv/bin/python -m pytest evals --live -q -s
+```
+
+See `agents/evals/README.md` for what they check.
 
 ### Writing Tests
 
@@ -250,9 +303,24 @@ describe('MyComponent', () => {
 
 ### AI Features
 
-1. Add Python code in `agents/agents/` or `agents/services/`.
+The agent CLI follows each wiki's `wiki.md`, and create-wiki takes its prompts
+from `wiki-template/.prompts/`. The app's own prompts only name the operation,
+pass the user's input and, where the app parses the reply, set its format.
+
+1. Add Python code in `agents/agents/` or `agents/services/`. Run the agent
+   through the `AgentBackend` interface (`agents/services/agent_backends/`) in
+   the narrowest mode that works: `READ`, `WRITE` or `CREATE`.
 2. Update schemas in `agents/models/schemas.py` if needed.
-3. Expose via FastAPI in `agents/main.py`.
+3. Expose via FastAPI in `agents/main.py`. Add `dependencies=[Depends(require_ready)]`
+   to routes that run the agent.
+4. Add a proxy route under `/api/ai/` in `server/index.ts`. The browser can't
+   call the agent service directly.
+5. If the job changes pages, snapshot `wiki/` before and after and record the
+   changes with `record_changes()` (`agents/services/page_history.py`), so they
+   show in the page history.
+
+To add another agent CLI, see "Adding another agent CLI backend" in
+[TECHNICAL.md](TECHNICAL.md).
 
 ## Reporting Issues
 
@@ -264,7 +332,7 @@ When filing a bug, please include:
 2. **Steps to reproduce** — Detailed steps to trigger the issue.
 3. **Expected behavior** — What should happen.
 4. **Actual behavior** — What actually happens.
-5. **Environment** — OS, Node.js version, Python version.
+5. **Environment** — OS, Node.js version, Python version, Kiro CLI version.
 6. **Screenshots/logs** — If applicable.
 
 ### Feature Requests

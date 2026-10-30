@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from agents.ask import AskAgent
 from agents.bulk_edit import BulkEditAgent
 from agents.create_wiki import CreateWikiAgent
-from agents.ingestion import IngestionAgent, find_content_root
+from agents.ingestion import IngestionAgent, find_content_root, is_supported_document
 from config import settings
 from models.schemas import (
     HealthStatus,
@@ -203,6 +203,8 @@ async def ingest_file(req: IngestRequest) -> dict:
     file_path = Path(req.file_path)
     if not file_path.exists():
         raise HTTPException(status_code=404, detail=f"File not found: {req.file_path}")
+    if not is_supported_document(file_path):
+        raise HTTPException(status_code=400, detail=f"{file_path.name} is not a file type the AI can add.")
     await ingestion_agent.enqueue_file(req.wiki_id, file_path)
     return {"ok": True, "queued": req.file_path}
 

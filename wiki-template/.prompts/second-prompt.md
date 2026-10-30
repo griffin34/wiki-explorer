@@ -1,6 +1,6 @@
 Now build my wiki. Create a wiki.md file and the full folder structure. Use the raw/ subfolders you proposed above, and always include an inbox/ folder as the landing zone for anything new or unsorted.
 
-**This is the canonical schema for this wiki. All LLM-specific instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.cursor/rules/wiki.mdc`) point here. Do not edit those files — edit this one.**
+**This is the canonical schema for this wiki. All LLM-specific instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, `.cursor/rules/wiki-assistant.mdc`, `.kiro/steering/wiki.md`) point here. Do not edit those files — edit this one.**
 
 Follow these architecture rules exactly:
 
@@ -23,15 +23,19 @@ RAW/ RULES:
 - raw/ content is IMMUTABLE -- you never edit the content of a source file.
 - You DO organize raw/ -- when something lands in inbox/, read it, rename it using the convention YYYY-MM-DD-descriptive-slug (keep the original file extension), and move it to the right bucket from the folders above.
 - If you're unsure about the date, use the date you processed it.
+- A file named `<name>.<ext>.md` next to `<name>.<ext>` (e.g. `2026-05-14-q3-report.pdf.md` next to `2026-05-14-q3-report.pdf`) is a readable text copy of that source, made by the Wiki Explorer app for PDFs, Office files and emails. Read the copy, but cite the original file, never treat the copy as a separate source, and keep the two together when moving them.
 
 WIKI/ RULES:
 - wiki/ is your territory. You create and maintain everything here. I review but don't hand-edit.
 - Every wiki page traces back to at least one source in raw/.
-- Contradictions are surfaced, not silently resolved. When two sources disagree, note both positions.## What the LLM Should NOT Do
+- Contradictions are surfaced, not silently resolved. When two sources disagree, note both positions.
+- log.md is chronological (oldest first; add new entries at the end). Every entry starts with a header line `## [YYYY-MM-DD] operation | Title`, where operation is one of init, add, ask, tidy or edit, followed by a few lines on what changed, with [[wikilinks]] to the pages touched.
+
+## What the LLM Should NOT Do
 - never hallucinate citations, only cite raw sources that exist in 'raw/'.
-- do not over-normalize.  Sometimes a note is just a note, not everyhting needs an entity page
+- do not over-normalize.  Sometimes a note is just a note, not everything needs an entity page
 - never delete wiki pages without explicit permission
-- Never send the wiki data to exteral services
+- Never send the wiki data to external services (no uploads, web searches or other web tools; the AI model you run on is fine)
 
 PAGE FORMAT:
 Every wiki page starts with YAML frontmatter:
@@ -89,4 +93,4 @@ STYLE:
 
 Keep the wiki.md concise -- around 60-80 lines. It's a starter, not an encyclopedia. I can expand it later.
 
-Then create the full folder structure with empty index.md and log.md starter files in wiki/.
+Then create the full folder structure with an empty index.md starter file in wiki/, and a log.md whose first entry is `## [YYYY-MM-DD] init | Wiki created`.

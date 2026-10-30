@@ -4,7 +4,12 @@ import remarkGfm from 'remark-gfm'
 import { useParams } from 'react-router-dom'
 import { useLog } from '../hooks/useWiki'
 
+// The wiki template's log operations are add, ask, tidy, edit and init; older
+// wikis use ingest, query and lint for the first three.
 const ENTRY_ICONS: Record<string, React.ReactNode> = {
+  add: <GitMerge size={13} />,
+  ask: <Search size={13} />,
+  tidy: <Wrench size={13} />,
   ingest: <GitMerge size={13} />,
   query: <Search size={13} />,
   lint: <Wrench size={13} />,
@@ -13,6 +18,9 @@ const ENTRY_ICONS: Record<string, React.ReactNode> = {
 }
 
 const ENTRY_COLORS: Record<string, string> = {
+  add: '#a6e3a1',
+  ask: '#89b4fa',
+  tidy: '#f9e2af',
   ingest: '#a6e3a1',
   query: '#89b4fa',
   lint: '#f9e2af',

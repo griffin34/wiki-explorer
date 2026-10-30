@@ -58,10 +58,28 @@ if ! command -v python3 &> /dev/null && ! command -v python &>/dev/null; then
     fi
 fi
 
-# Prefer python3
-if command -v python3 &>/dev/null; then PYTHON=python3
-else PYTHON=python; fi
-echo "✅ $($PYTHON --version)"
+# The agent service needs Python 3.10 or newer. macOS's own python3 is 3.9, so
+# prefer a newer versioned python if one is installed.
+PYTHON=""
+for candidate in python3.13 python3.12 python3.11 python3.10 python3 python; do
+    if command -v "$candidate" &>/dev/null && \
+       "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        PYTHON="$(command -v "$candidate")"
+        break
+    fi
+done
+if [ -z "$PYTHON" ]; then
+    if $IS_MAC; then
+        echo "📦 Python 3.10+ not found — installing Python 3.12..."
+        ensure_brew && brew install python@3.12
+        PYTHON="$(brew --prefix)/bin/python3.12"
+    else
+        echo "❌ Python 3.10 or newer is required. Please install it from https://python.org"
+        exit 1
+    fi
+fi
+export PYTHON
+echo "✅ $($PYTHON --version) ($PYTHON)"
 
 # Ensure python3-venv is available on Debian/Ubuntu
 if ! $PYTHON -m venv --help &>/dev/null 2>&1; then
@@ -69,17 +87,13 @@ if ! $PYTHON -m venv --help &>/dev/null 2>&1; then
     sudo apt-get install -y python3-venv 2>/dev/null || true
 fi
 
-# ─── 3. Ollama (required for AI features) ────────────────────────────────────
-if ! command -v ollama &>/dev/null; then
-    echo "📦 Ollama not found — installing..."
-    if $IS_MAC; then
-        ensure_brew && brew install ollama
-    else
-        curl -fsSL https://ollama.com/install.sh | sh
-    fi
+# ─── 3. Agent CLI (needed to run the app, not to build it) ───────────────────
+# The app does its AI work with Kiro CLI, using the user's own account.
+if command -v kiro-cli &>/dev/null || [ -x "$HOME/.toolbox/bin/kiro-cli" ] || [ -x "$HOME/.local/bin/kiro-cli" ]; then
+    echo "✅ Kiro CLI found"
+else
+    echo "ℹ️  Kiro CLI not found. The app will ask for it on first launch: https://kiro.dev/cli"
 fi
-echo "✅ Ollama installed"
-echo "   (Models will be pulled automatically when the app starts)"
 
 # ─── Build Steps ─────────────────────────────────────────────────────────────
 
@@ -97,19 +111,17 @@ npx tsc -p tsconfig.electron.json
 
 # Set up Python virtual environment for agents
 echo "🐍 Setting up Python environment..."
-if [ ! -d "agents/.venv" ]; then
-    python3 -m venv agents/.venv
+if [ ! -d "agents/.venv" ] || ! agents/.venv/bin/python -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+    rm -rf agents/.venv
+    "$PYTHON" -m venv agents/.venv
 fi
 source agents/.venv/bin/activate
 pip install -q -r agents/requirements.txt
 deactivate
 
-# Build bundled Python agent (PyInstaller)
-echo "📦 Building Python agent bundle..."
-npm run build:agent
-
-# Build the macOS app
-echo "🍎 Building macOS app..."
+# Build the bundled Python agent (PyInstaller) and the macOS app.
+# electron:build:mac runs build:agent first.
+echo "🍎 Building the agent bundle and the macOS app..."
 npm run electron:build:mac
 
 # Clean up build artifacts

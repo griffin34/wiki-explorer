@@ -5,7 +5,7 @@ Sandboxing uses a Kiro custom agent per mode, written into the wiki's
 any tool use that would need approval is denied rather than prompted, so tools
 are auto-approved only for paths inside the wiki and everything else fails
 closed. See agents/tests/test_agent_backend_kiro.py and the live sandbox check
-in agents/evals/test_data/add/README.md.
+in agents/evals/eval_agent_sandbox.py.
 """
 from __future__ import annotations
 

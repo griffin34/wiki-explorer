@@ -10,7 +10,7 @@ import { useTheme } from '../ThemeContext'
 import PageEditor from './PageEditor'
 import PageHistory from './PageHistory'
 import type { Components } from 'react-markdown'
-import { PAGE_TYPE_COLORS } from '../types'
+import { typeColor } from '../types'
 
 type PageTab = 'view' | 'edit' | 'history'
 
@@ -23,8 +23,19 @@ function processWikiLinks(content: string, wikiId: string): string {
   })
 }
 
+/** Frontmatter `sources`: the template writes a list of raw/ paths; older pages a count. */
+function sourceList(value: unknown): { count: number; paths: string[] } {
+  if (Array.isArray(value)) {
+    const paths = value.filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+    return { count: paths.length, paths }
+  }
+  if (typeof value === 'string' && value.trim()) return { count: 1, paths: [value.trim()] }
+  const n = Number(value)
+  return { count: Number.isFinite(n) && n > 0 ? n : 0, paths: [] }
+}
+
 function FrontmatterBadge({ type }: { type: string }) {
-  const color = PAGE_TYPE_COLORS[type] || PAGE_TYPE_COLORS.page
+  const color = typeColor(type)
   return (
     <span
       className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium"
@@ -120,7 +131,7 @@ export default function WikiPage() {
     ? rawTags.split(',').map((t) => t.trim()).filter(Boolean)
     : []
   const updated = fm.updated as string
-  const sources = fm.sources as number
+  const { count: sources, paths: sourcePaths } = sourceList(fm.sources)
 
   const processedContent = processWikiLinks(page.content, wikiId)
 
@@ -171,7 +182,10 @@ export default function WikiPage() {
             <div className="flex items-center gap-2 mb-3">
               <FrontmatterBadge type={type} />
               {sources > 0 && (
-                <span className="flex items-center gap-1 text-xs text-[var(--text-muted)]">
+                <span
+                  className="flex items-center gap-1 text-xs text-[var(--text-muted)]"
+                  title={sourcePaths.length ? sourcePaths.join('\n') : undefined}
+                >
                   <BookOpen size={11} />
                   {sources} source{sources !== 1 ? 's' : ''}
                 </span>

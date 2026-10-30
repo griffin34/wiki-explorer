@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate, useLocation } from 'react-router-dom'
 import { X, Loader2, CheckCircle2, XCircle, FileText, Sparkles } from 'lucide-react'
 import { useWikiSocket } from '../hooks/useWiki'
 import type { WsEvent } from '../types'
@@ -20,7 +20,8 @@ interface Toast {
 
 export default function AIToast() {
   const navigate = useNavigate()
-  const { id: currentWikiId } = useParams<{ id: string }>()
+  // Rendered outside <Routes>, so route params aren't available here.
+  const currentWikiId = useLocation().pathname.match(/^\/wiki\/([^/]+)/)?.[1]
   const [toasts, setToasts] = useState<Toast[]>([])
 
   const handleEvent = useCallback(

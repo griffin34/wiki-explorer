@@ -1,7 +1,7 @@
 """Bulk AI edit with a preview, done by the wiki's agent.
 
 The agent edits files directly, so a preview runs it on a scratch copy of the
-wiki: the app copies wiki.md, the rule files and wiki/, hard-links raw/ (the
+wiki: the app copies wiki.md, .kiro/steering/ and wiki/, hard-links raw/ (the
 agent can't write there, so the originals are safe), runs the WRITE agent with
 the user's instruction, and compares the copy with the real wiki. Apply copies
 the selected pages into the real wiki and records them in the revision history,

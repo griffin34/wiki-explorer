@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     # Agent CLI that does the AI work, run headlessly in the wiki folder
     # (services/agent_backends/). Env: AGENT_BACKEND, AGENT_TIMEOUT, ...
     agent_backend: str = "kiro"
-    agent_timeout: int = 900  # seconds for one ADD, ASK or create run
+    agent_timeout: int = 900  # seconds for one ADD, ASK, create or bulk-edit preview run
     agent_file_timeout: int = 300  # seconds for deciding where an inbox file goes
 
     # The wiki template (prompts and rule files). Electron sets WIKI_TEMPLATE_DIR.

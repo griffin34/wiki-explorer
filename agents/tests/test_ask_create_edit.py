@@ -271,6 +271,15 @@ def test_unknown_wiki_is_404(client):
     assert client.post("/ask", json={"wiki_id": "nope", "question": "q"}).status_code == 404
 
 
+def test_ingest_route_refuses_files_add_cannot_process(client, tmp_path):
+    image = tmp_path / "photo.png"
+    image.write_bytes(b"\x89PNG")
+    with patch.object(main.ingestion_agent, "enqueue_file") as enqueue:
+        response = client.post("/ingest", json={"wiki_id": "w1", "file_path": str(image)})
+    assert response.status_code == 400
+    enqueue.assert_not_called()
+
+
 def test_agent_failures_map_to_http_errors(client):
     from services.agent_backends import AgentAuthError
 

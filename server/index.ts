@@ -686,7 +686,8 @@ app.get('/api/wikis/:id/wiki', (_req, res) => {
       /* v8 ignore next */
       type: (data.type as string) || 'page',
       tags,
-      sources: (data.sources as number) || 0,
+      // The template writes a list of raw/ paths; older pages a number
+      sources: Array.isArray(data.sources) ? data.sources.length : Number(data.sources) || 0,
       created: (data.created as string) || '',
       updated: (data.updated as string) || '',
       links,
@@ -1037,7 +1038,9 @@ app.post('/api/wikis/:id/pages/*/revert', (req, res) => {
     const restored = target.change.after_content
     if (typeof restored !== 'string') {
       return res.status(409).json({
-        error: 'This version was recorded by an older version of the app and cannot be restored exactly.',
+        error: target.change.action === 'delete'
+          ? 'That change deleted the page, so there is no version to restore.'
+          : 'This version was recorded by an older version of the app and cannot be restored exactly.',
       })
     }
 

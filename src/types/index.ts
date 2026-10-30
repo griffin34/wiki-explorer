@@ -38,16 +38,11 @@ export interface WikiPageDetail {
   backlinks: string[]
 }
 
-export type PageType =
-  | 'overview'
-  | 'entity'
-  | 'concept'
-  | 'source'
-  | 'comparison'
-  | 'timeline'
-  | 'question'
-  | 'analysis'
-  | 'page'
+/**
+ * A page's frontmatter `type`. Free-form: the wiki template lets the AI use any
+ * label that fits (person, project, concept, tool, summary, ...).
+ */
+export type PageType = string
 
 // ─── Graph ────────────────────────────────────────────────────────────────────
 
@@ -124,9 +119,25 @@ export const PAGE_TYPE_COLORS: Record<string, string> = {
   question: '#f38ba8',
   analysis: '#74c7ec',
   page: '#6c7086',
+  // Types the wiki template suggests
+  person: '#a6e3a1',
+  project: '#fab387',
+  summary: '#f9e2af',
 }
 
 export const WIKI_DEFAULT_COLORS = [
   '#89b4fa', '#a6e3a1', '#cba6f7', '#f9e2af',
   '#89dceb', '#fab387', '#f38ba8', '#74c7ec',
 ]
+
+/** Extra colors for page types not in PAGE_TYPE_COLORS. */
+const EXTRA_TYPE_COLORS = ['#f5c2e7', '#94e2d5', '#b4befe', '#eba0ac', '#f2cdcd', '#a6adc8']
+
+/** A page type's color: a fixed one for common types, otherwise a stable pick by name. */
+export function typeColor(type: string | undefined): string {
+  if (!type) return PAGE_TYPE_COLORS.page
+  if (PAGE_TYPE_COLORS[type]) return PAGE_TYPE_COLORS[type]
+  let hash = 0
+  for (const ch of type) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0
+  return EXTRA_TYPE_COLORS[hash % EXTRA_TYPE_COLORS.length]
+}

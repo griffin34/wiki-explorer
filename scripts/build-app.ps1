@@ -28,7 +28,7 @@ Write-Host "✅ Node $(node -v)" -ForegroundColor Green
 if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
     Write-Host "📦 Python not found — installing..." -ForegroundColor Yellow
     if (Get-Command winget -ErrorAction SilentlyContinue) {
-        winget install --id Python.Python.3.11 --accept-package-agreements --accept-source-agreements --silent
+        winget install --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements --silent
     } elseif (Get-Command choco -ErrorAction SilentlyContinue) {
         choco install python --yes
     } else {
@@ -40,32 +40,20 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
 }
 Write-Host "✅ Python $(python --version)" -ForegroundColor Green
 
-# ─── 3. Ollama (required for AI features) ────────────────────────────────────
-if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
-    Write-Host "📦 Ollama not found — installing..." -ForegroundColor Yellow
-    if (Get-Command winget -ErrorAction SilentlyContinue) {
-        winget install --id Ollama.Ollama --accept-package-agreements --accept-source-agreements --silent
-    } else {
-        Write-Host "❌ Cannot auto-install Ollama. Please download from https://ollama.ai" -ForegroundColor Red
-        exit 1
-    }
-    # Refresh PATH
-    $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+# The agent service needs Python 3.10 or newer.
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "❌ Python 3.10 or newer is required. Please install it from https://python.org" -ForegroundColor Red
+    exit 1
 }
-Write-Host "✅ Ollama installed" -ForegroundColor Green
 
-# Pull required models if not present
-Write-Host "📦 Checking Ollama models..." -ForegroundColor Yellow
-$models = ollama list 2>$null
-if ($models -notmatch "nomic-embed-text") {
-    Write-Host "   Pulling nomic-embed-text (embedding model)..."
-    ollama pull nomic-embed-text
+# ─── 3. Agent CLI (needed to run the app, not to build it) ───────────────────
+# The app does its AI work with Kiro CLI, using the user's own account.
+if (Get-Command kiro-cli -ErrorAction SilentlyContinue) {
+    Write-Host "✅ Kiro CLI found" -ForegroundColor Green
+} else {
+    Write-Host "ℹ️  Kiro CLI not found. The app will ask for it on first launch: https://kiro.dev/cli" -ForegroundColor Yellow
 }
-if ($models -notmatch "qwen3:8b") {
-    Write-Host "   Pulling qwen3:8b (chat model)..."
-    ollama pull qwen3:8b
-}
-Write-Host "✅ Ollama models ready" -ForegroundColor Green
 
 # ─── Build Steps ─────────────────────────────────────────────────────────────
 

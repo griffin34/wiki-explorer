@@ -96,6 +96,18 @@ describe('WikiPage', () => {
     expect(screen.getByText(/2 source/)).toBeInTheDocument()
   })
 
+  it('counts sources written as a list of raw/ paths (the template format)', async () => {
+    const sources = ['raw/emails/2026-10-20-offsite.eml', 'raw/notes/2026-10-21-status.md', 'raw/pdfs/q3.pdf']
+    vi.mocked(useWikiPage).mockReturnValue({
+      page: makePage({ frontmatter: { title: 'Dana', type: 'person', tags: [], updated: '2026-10-21', sources } }),
+      loading: false,
+      error: null,
+    })
+    renderWithRouter(<WikiPage />, { route: '/wiki/w1/page/people/dana', path: '/wiki/:wikiId/page/*' })
+    const badge = await screen.findByText(/3 sources/)
+    expect(badge.closest('span')).toHaveAttribute('title', sources.join('\n'))
+  })
+
   it('renders markdown content', async () => {
     vi.mocked(useWikiPage).mockReturnValue({ page: makePage(), loading: false, error: null })
     renderWithRouter(<WikiPage />, {

@@ -4,55 +4,75 @@ inclusion: always
 
 # Wiki Explorer — Agent Instructions
 
-This is the **wiki-explorer** app: a local-first personal second-brain wiki with
-AI-powered semantic search, ingestion, and editing. It runs as an Electron desktop
+This is the **wiki-explorer** app: a friendly UI over personal second-brain
+wikis, for people who don't use an IDE. It runs the same wiki workflow an IDE
+assistant runs, following each wiki's own rules. It runs as an Electron desktop
 app and can also run from source in the browser.
 
 ## Architecture (three layers)
 
 - **Frontend**: `src/` — React, React Router, Tailwind / Catppuccin theme. Views
-  include the wiki selector, page viewer, markdown editor, knowledge graph, AI
-  search, activity log, and AI settings.
+  include the wiki selector, create-wiki wizard, page viewer and editor with
+  page history, knowledge graph, Ask (`AskView.tsx`), activity log, and the AI
+  bulk edit panel. `ReadinessGate.tsx` keeps the UI closed until the agent CLI
+  is ready.
 - **Node/Express server**: `server/index.ts` — REST API + WebSocket file watcher
   (chokidar). Manages the wiki registry, reads/writes pages, computes stats and
-  the link graph, handles inbox uploads, tracks a per-page revision changelog,
-  and proxies `/api/ai/*` to the Python service.
-- **Python FastAPI agent service**: `agents/` (port 8000) — the AI backend with
-  three agents: ingestion (files → MarkItDown → chunk → embed → ChromaDB), wiki
-  (chunks → LLM → entity/source pages), and search (query → retrieve → RAG).
+  the link graph, handles inbox uploads, keeps the per-page revision history in
+  `wiki/.changelog/`, and proxies `/api/ai/*` to the Python service.
+- **Python FastAPI agent service**: `agents/` (port 8000) — runs an agent CLI
+  headlessly inside the wiki folder: ADD (`agents/ingestion.py`), ASK
+  (`agents/ask.py`), create-wiki (`agents/create_wiki.py`) and bulk edit
+  (`agents/bulk_edit.py`). MarkItDown makes text copies of non-text sources.
 
 Data registry: `data/vaults.json` — registry of added wikis (path, name, color).
+Both services listen on `127.0.0.1` only. The server rejects other `Host` and
+`Origin` headers, and the agent service has no CORS, so the browser reaches it
+only through the server.
 
 ## AI stack
 
-- **Ollama** (local): `nomic-embed-text` for embeddings (always local) and
-  `qwen3:8b` as the default local generation model.
-- **ChromaDB** for vector storage (per-wiki collections).
-- Optional **Claude / OpenAI / xAI** providers for generation, configured via AI
-  settings and selected by the LLM router (`agents/services/`).
+- An **agent CLI**, run headlessly with the user's own account. Kiro CLI is the
+  first backend (`agents/services/agent_backends/kiro.py`); backends are
+  swappable behind `agent_backends/base.py` and chosen with `AGENT_BACKEND`.
+- The agent reads the wiki's own rules (`wiki.md` plus the `llm-rules.md`
+  copies, including `.kiro/steering/wiki.md`), exactly as in an IDE. There are
+  no app-specific prompts for page content.
+- Sandbox, per run mode: READ reads the wiki folder; WRITE can also write under
+  `wiki/`; CREATE can also write `wiki.md`. No shell, web or MCP tools, and
+  never writes to `raw/`, `.kiro/` or `.git/`. For Kiro this is
+  `<wiki>/.kiro/agents/wiki-explorer-{read,write,create}.json`.
+- ADD is two-step: the READ agent replies `MOVE raw/inbox/<file> -> raw/<folder>/<name>`,
+  the app validates it and moves the file without overwriting, then the WRITE
+  agent is asked to ADD it. PDFs, Office files and emails get a readable text
+  copy `<name>.<ext>.md` beside the original.
+- The app snapshots `wiki/` around each AI job and records the changes as
+  history entries (`agent_add`, `ai_bulk`) with the full page text before and
+  after, so a page can be restored exactly.
+- No Ollama, ChromaDB, embeddings or cloud provider keys. Those were removed.
 
 ## Key conventions
 
 - All terminology uses "wiki" (not "vault"), though some internal code still uses
   `vault` (e.g. `VaultSelector`, `data/vaults.json`).
 - The UI supports editing. Pages can be edited manually in `PageEditor.tsx`
-  (saved via `PUT /api/wikis/:id/pages/:slug`) and changed in bulk through the
-  natural-language AI edit panel (`AIEditPanel.tsx` → `/api/ai/edit/preview` and
-  `/api/ai/edit/apply`). Edits are versioned with a per-page revision history.
+  (saved via `PUT /api/wikis/:id/pages/:slug`, which sets the page's `updated:`
+  date) and changed in bulk through `AIEditPanel.tsx` → `/api/ai/edit/preview`
+  (the agent edits a scratch copy) and `/api/ai/edit/apply`. Every change is
+  recorded in the page's history and can be restored.
 - There are two wiki-creation paths that produce the same result:
   1. **IDE skill**: `/create-wiki` (in `wiki-template/.claude|.cursor|.github/skills/create-wiki/SKILL.md`)
      is run by an IDE assistant (Claude Code, Cursor, Copilot, etc.). It uses the
      prompts in `wiki-template/.prompts/` (`initial-prompt.md`, `second-prompt.md`,
      `llm-rules.md`) to propose folders, build `wiki.md` + `raw/` + `wiki/`, and
-     install `CLAUDE.md`, `.cursor/rules/wiki-assistant.mdc`, and
-     `.github/copilot-instructions.md` into the new wiki.
-  2. **In-app wizard**: `CreateWikiWizard.tsx` calls `propose_wiki_structure` /
-     `setup_wiki` in `agents/main.py`, which reimplements the same steps and writes
-     the same rules files.
-- The in-app Python agents (Ollama / Claude / OpenAI / xAI via the LLM router) do
-  NOT read the skill, `wiki.md`, or `llm-rules.md`. They use their own hardcoded
-  prompts in `agents/agents/wiki.py`. The skill and `wiki.md` operating manual
-  (ADD / ASK / TIDY UP) govern IDE assistants that open the wiki folder directly.
+     install `CLAUDE.md`, `.cursor/rules/wiki-assistant.mdc`,
+     `.github/copilot-instructions.md` and `.kiro/steering/wiki.md` into the new wiki.
+  2. **In-app wizard**: `CreateWikiWizard.tsx` → `/api/ai/wiki/propose-structure`
+     and `/api/ai/wiki/setup` → `agents/create_wiki.py`, which runs the same
+     template prompts through the agent CLI and installs the same four rule files.
+- The template defines the page format the UI reads: frontmatter `type` is
+  free-form, `sources` is a list of `raw/` paths, and `wiki/log.md` entries
+  start with `## [YYYY-MM-DD] operation | Title` (add, ask, tidy, edit, init).
 - The server and sidebar tell users to run `/create-wiki` in their IDE when a wiki
   has no `raw/inbox/` folder.
 - Wikis created from this app are self-managed. Each has its own copy of the rules

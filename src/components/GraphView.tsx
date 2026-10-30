@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { useNavigate, useOutletContext, useParams } from 'react-router-dom'
 import * as d3 from 'd3'
 import { Loader2, ZoomIn, ZoomOut, Maximize2, Filter } from 'lucide-react'
 import { useGraphData } from '../hooks/useWiki'
 import { useTheme } from '../ThemeContext'
-import type { GraphNode, PageType } from '../types'
-import { PAGE_TYPE_COLORS } from '../types'
+import type { GraphNode } from '../types'
+import { typeColor } from '../types'
 
 const NODE_RADIUS_BASE = 5
 const NODE_RADIUS_SCALE = 2.5
@@ -17,11 +17,6 @@ function nodeRadius(n: GraphNode): number {
 type D3Node = GraphNode & d3.SimulationNodeDatum
 type D3Link = { source: D3Node; target: D3Node }
 
-const ALL_TYPES: PageType[] = [
-  'overview', 'entity', 'concept', 'source',
-  'comparison', 'timeline', 'question', 'analysis', 'page',
-]
-
 export default function GraphView() {
   const svgRef = useRef<SVGSVGElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -32,12 +27,19 @@ export default function GraphView() {
   const { theme } = useTheme()
 
   const [hovered, setHovered] = useState<D3Node | null>(null)
-  const [filteredTypes, setFilteredTypes] = useState<Set<PageType>>(new Set(ALL_TYPES))
+  // Types are free-form, so the filter lists the ones this wiki uses and
+  // remembers the ones the user turned off.
+  const [hiddenTypes, setHiddenTypes] = useState<Set<string>>(new Set())
   const [showFilter, setShowFilter] = useState(false)
   const zoomRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null)
 
-  const toggleType = useCallback((type: PageType) => {
-    setFilteredTypes((prev) => {
+  const allTypes = useMemo(
+    () => [...new Set((graph?.nodes ?? []).map((n) => n.type || 'page'))].sort(),
+    [graph]
+  )
+
+  const toggleType = useCallback((type: string) => {
+    setHiddenTypes((prev) => {
       const next = new Set(prev)
       if (next.has(type)) next.delete(type)
       else next.add(type)
@@ -57,8 +59,8 @@ export default function GraphView() {
     svg.attr('width', width).attr('height', height)
 
     // Filter nodes
-    const visibleNodes: D3Node[] = (graph.nodes as D3Node[]).filter((n) =>
-      filteredTypes.has(n.type as PageType)
+    const visibleNodes: D3Node[] = (graph.nodes as D3Node[]).filter(
+      (n) => !hiddenTypes.has(n.type || 'page')
     )
     const visibleIds = new Set(visibleNodes.map((n) => n.id))
 
@@ -131,7 +133,7 @@ export default function GraphView() {
 
     // Node circles — type filter ensures only known types reach here, fallback is defensive
     /* v8 ignore start */
-    const nodeColor = (d: D3Node): string => PAGE_TYPE_COLORS[d.type] || PAGE_TYPE_COLORS.page
+    const nodeColor = (d: D3Node): string => typeColor(d.type)
     /* v8 ignore stop */
     nodeGroup
       .append('circle')
@@ -212,7 +214,7 @@ export default function GraphView() {
     return () => {
       simulation.stop()
     }
-  }, [graph, filteredTypes, navigate, wikiId, theme])
+  }, [graph, hiddenTypes, navigate, wikiId, theme])
 
   const handleZoomIn = () => {
     /* v8 ignore next */
@@ -262,7 +264,7 @@ export default function GraphView() {
                   <div className="flex items-center gap-2 mb-0.5">
                     <span
                       className="w-2 h-2 rounded-full flex-shrink-0"
-                      style={{ backgroundColor: PAGE_TYPE_COLORS[hovered.type] || PAGE_TYPE_COLORS.page }}
+                      style={{ backgroundColor: typeColor(hovered.type) }}
                     />
                     <span className="text-sm font-medium text-[var(--text-primary)]">{hovered.title}</span>
                   </div>
@@ -321,20 +323,20 @@ export default function GraphView() {
                   Page types
                 </p>
                 <div className="space-y-1">
-                  {ALL_TYPES.map((type) => (
+                  {allTypes.map((type) => (
                     <label
                       key={type}
                       className="flex items-center gap-2 cursor-pointer text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     >
                       <input
                         type="checkbox"
-                        checked={filteredTypes.has(type)}
+                        checked={!hiddenTypes.has(type)}
                         onChange={() => toggleType(type)}
                         className="accent-[var(--accent)]"
                       />
                       <span
                         className="w-2 h-2 rounded-full"
-                        style={{ backgroundColor: PAGE_TYPE_COLORS[type] }}
+                        style={{ backgroundColor: typeColor(type) }}
                       />
                       {type}
                     </label>
@@ -348,11 +350,11 @@ export default function GraphView() {
           <div className="absolute bottom-6 left-6 bg-[var(--surface-80)] backdrop-blur border border-[var(--border)] rounded-lg px-3 py-2">
             <p className="text-xs text-[var(--text-muted)] mb-1.5 font-medium">Node size = link count</p>
             <div className="flex flex-wrap gap-x-3 gap-y-1">
-              {ALL_TYPES.filter((t) => filteredTypes.has(t)).map((type) => (
+              {allTypes.filter((t) => !hiddenTypes.has(t)).map((type) => (
                 <div key={type} className="flex items-center gap-1.5">
                   <span
                     className="w-2 h-2 rounded-full"
-                    style={{ backgroundColor: PAGE_TYPE_COLORS[type] }}
+                    style={{ backgroundColor: typeColor(type) }}
                   />
                   <span className="text-xs text-[var(--text-muted)]">{type}</span>
                 </div>

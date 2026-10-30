@@ -76,9 +76,19 @@ if ! command -v python3 &>/dev/null && ! command -v python &>/dev/null; then
   fi
 fi
 
-# Prefer python3
-if command -v python3 &>/dev/null; then PYTHON=python3
-else PYTHON=python; fi
+# The agent service needs Python 3.10+. macOS's own python3 is 3.9, so prefer
+# a newer versioned python if one is installed.
+PYTHON=""
+for candidate in python3.13 python3.12 python3.11 python3.10 python3 python; do
+  if command -v "$candidate" &>/dev/null && \
+     "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+    PYTHON="$candidate"; break
+  fi
+done
+if [[ -z "$PYTHON" ]]; then
+  error "Python 3.10 or newer is required (macOS: brew install python@3.12)."
+  exit 1
+fi
 success "Python $($PYTHON --version)"
 
 # Ensure python3-venv is available on Debian/Ubuntu (common omission)

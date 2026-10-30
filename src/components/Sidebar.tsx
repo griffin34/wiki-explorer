@@ -21,7 +21,7 @@ import {
 import { useSearch, useRawFiles, useWikis } from '../hooks/useWiki'
 import { api } from '../utils/api'
 import type { WikiPageMeta, SearchResult, PageType, RawFile } from '../types'
-import { PAGE_TYPE_COLORS } from '../types'
+import { typeColor } from '../types'
 import IngestStatus from './IngestStatus'
 
 interface SidebarProps {
@@ -112,7 +112,7 @@ function PageTree({ wikiId, pages }: { wikiId: string; pages: WikiPageMeta[] }) 
                       location.pathname === `/wiki/${wikiId}/page/${page.id}` ||
                       location.pathname === `/wiki/${wikiId}/page/${page.id}/`
                     /* v8 ignore next */
-                    const color = PAGE_TYPE_COLORS[page.type] || PAGE_TYPE_COLORS.page
+                    const color = typeColor(page.type)
                     /* v8 ignore next */
                     const icon = TYPE_ICONS[page.type] || '○'
                     return (
@@ -171,7 +171,7 @@ function SearchResults({
     <div>
       {results.map((r) => {
         /* v8 ignore next */
-        const rColor = PAGE_TYPE_COLORS[r.type] || PAGE_TYPE_COLORS.page
+        const rColor = typeColor(r.type)
         /* v8 ignore next */
         const rIcon = TYPE_ICONS[r.type] || '○'
         return (
