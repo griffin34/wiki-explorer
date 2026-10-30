@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import uuid
@@ -17,17 +16,11 @@ from agents.ask import AskAgent
 from agents.bulk_edit import BulkEditAgent
 from agents.create_wiki import CreateWikiAgent
 from agents.ingestion import IngestionAgent, find_content_root
-from agents.search import SearchAgent
 from config import settings
 from models.schemas import (
-    AISettings,
-    AISettingsResponse,
-    AISettingsUpdateRequest,
     HealthStatus,
     IngestRequest,
-    SearchRequest,
     WikiConfig,
-    SearchResponse,
     WikiSetupProposeRequest,
     WikiSetupProposeResponse,
     WikiSetupCreateRequest,
@@ -40,16 +33,9 @@ from models.schemas import (
     AskPage,
     AskRequest,
     AskResponse,
-    ProviderKeyRequest,
 )
-from services.ai_settings_service import AISettingsService
 from services.changelog_service import ChangelogService
-from services.chroma_service import ChromaService
-from services.llm_providers.base import AuthConfigError, TransientProviderError
-from services.llm_providers.registry import PROVIDER_SPECS, create_provider
-from services.llm_router import LLMRouter
 from services.markitdown_service import MarkItDownService
-from services.ollama_service import OllamaService
 from services.agent_backends import AgentAuthError, AgentRunError, get_backend
 from services.readiness import Readiness, ReadinessGate, not_ready_message
 
@@ -63,12 +49,8 @@ logger = logging.getLogger(__name__)
 # Service + agent singletons
 # ---------------------------------------------------------------------------
 
-ollama_svc = OllamaService()
-chroma_svc = ChromaService()
 markitdown_svc = MarkItDownService()
 changelog_svc = ChangelogService()
-ai_settings_svc = AISettingsService()
-llm_router = LLMRouter(ollama_svc)
 
 agent_backend = get_backend(settings.agent_backend)
 
@@ -79,7 +61,6 @@ def load_llm_rules() -> str:
 
 
 ingestion_agent = IngestionAgent(agent_backend, markitdown_svc, changelog_svc, load_llm_rules)
-search_agent = SearchAgent(llm_router, chroma_svc)
 ask_agent = AskAgent(agent_backend, load_llm_rules, settings.agent_timeout)
 bulk_edit_agent = BulkEditAgent(agent_backend, changelog_svc, load_llm_rules, settings.agent_timeout)
 create_agent = CreateWikiAgent(agent_backend, settings.wiki_template_dir, settings.agent_timeout)
@@ -108,51 +89,10 @@ ingestion_agent.gate = readiness_gate
 
 
 async def require_ready() -> None:
-    """FastAPI dependency: refuse model-backed requests until setup is done."""
+    """FastAPI dependency: refuse AI requests until the agent CLI is ready."""
     state = await readiness_gate.status()
     if not state.ready:
         raise HTTPException(status_code=503, detail=not_ready_message(state))
-
-# In-memory API keys for this process. Set from env/.env at startup (dev
-# mode) and/or live via POST /settings (Electron, after decrypting its
-# store). Never written back to ai-settings.json — that file holds only
-# non-secret provider/model choice.
-_api_keys: dict[str, str] = {}
-if settings.anthropic_api_key:
-    _api_keys["anthropic"] = settings.anthropic_api_key
-if settings.openai_api_key:
-    _api_keys["openai"] = settings.openai_api_key
-if settings.xai_api_key:
-    _api_keys["xai"] = settings.xai_api_key
-
-
-class _UnconfiguredProvider:
-    """Sentinel for a provider that's marked active in ai-settings.json but
-    has no key available in this process yet (e.g. a fresh dev-mode start
-    without the matching env var). generate() must raise AuthConfigError —
-    the same contract as a revoked key — never silently behave like Ollama,
-    since active_provider_id still correctly reports the real provider."""
-
-    async def generate(self, prompt: str, system: str | None = None) -> str:
-        raise AuthConfigError("No API key configured for this provider in this session")
-
-
-def _apply_ai_settings(ai_settings) -> None:
-    """Configure llm_router from an AISettings object + the current _api_keys."""
-    provider_id = ai_settings.active_provider
-    if provider_id == "ollama":
-        llm_router.configure("ollama", None, ai_settings.auto_fallback_to_ollama)
-        return
-    api_key = _api_keys.get(provider_id)
-    provider_settings = ai_settings.providers.get(provider_id)
-    if not api_key or not provider_settings:
-        llm_router.configure(provider_id, _UnconfiguredProvider(), ai_settings.auto_fallback_to_ollama)
-        return
-    generator = create_provider(provider_id, api_key=api_key, model=provider_settings.model)
-    llm_router.configure(provider_id, generator, ai_settings.auto_fallback_to_ollama)
-
-
-_apply_ai_settings(ai_settings_svc.load())
 
 
 # ---------------------------------------------------------------------------
@@ -192,25 +132,6 @@ async def agent_auth_error_handler(request, exc: AgentAuthError):
 @app.exception_handler(AgentRunError)
 async def agent_run_error_handler(request, exc: AgentRunError):
     return JSONResponse(status_code=503, content={"detail": f"The AI agent failed: {exc}"})
-
-
-# Provider errors raised by llm_router.generate() (bad/revoked key, provider
-# outage) become actionable HTTP errors instead of generic 500s — which
-# Express would otherwise surface as "Agent service not running".
-@app.exception_handler(AuthConfigError)
-async def auth_config_error_handler(request, exc: AuthConfigError):
-    return JSONResponse(
-        status_code=401,
-        content={"detail": f"AI provider authentication failed: {exc}. Check your API key in AI Provider Settings."},
-    )
-
-
-@app.exception_handler(TransientProviderError)
-async def transient_provider_error_handler(request, exc: TransientProviderError):
-    return JSONResponse(
-        status_code=503,
-        content={"detail": f"AI provider temporarily unavailable: {exc}"},
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -397,24 +318,6 @@ async def ask(req: AskRequest) -> AskResponse:
 
 
 # ---------------------------------------------------------------------------
-# Search
-# ---------------------------------------------------------------------------
-
-@app.post("/search", response_model=SearchResponse, dependencies=[Depends(require_ready)])
-async def search(req: SearchRequest) -> SearchResponse:
-    return await search_agent.search(req.wiki_id, req.query, req.top_k)
-
-
-@app.get("/search/suggestions")
-async def search_suggestions(
-    wiki_id: str = Query(...),
-    prefix: str = Query(default=""),
-) -> list[str]:
-    # Stub — can be implemented later
-    return []
-
-
-# ---------------------------------------------------------------------------
 # Bulk AI edit (preview on a scratch copy, then apply) and history
 # ---------------------------------------------------------------------------
 
@@ -443,86 +346,6 @@ async def get_edit_history(
     limit: int = Query(default=50),
 ) -> list:
     return await changelog_svc.get_history(_content_root(wiki_id), page=page, limit=limit)
-
-
-# ---------------------------------------------------------------------------
-# AI Settings
-# ---------------------------------------------------------------------------
-
-@app.get("/settings", response_model=AISettingsResponse)
-async def get_ai_settings() -> AISettingsResponse:
-    ai_settings = ai_settings_svc.load()
-    return AISettingsResponse(
-        active_provider=ai_settings.active_provider,
-        auto_fallback_to_ollama=ai_settings.auto_fallback_to_ollama,
-        providers=ai_settings.providers,
-        keys_configured={pid: pid in _api_keys for pid in PROVIDER_SPECS if pid != "ollama"},
-    )
-
-
-@app.post("/settings", response_model=AISettingsResponse)
-async def update_ai_settings(req: AISettingsUpdateRequest) -> AISettingsResponse:
-    if req.active_provider not in PROVIDER_SPECS:
-        raise HTTPException(status_code=400, detail=f"Unknown provider: {req.active_provider!r}")
-
-    if req.api_key:
-        _api_keys[req.active_provider] = req.api_key
-
-    existing_settings = ai_settings_svc.load()
-    merged_providers = {**existing_settings.providers, **req.providers}
-
-    new_settings = AISettings(
-        active_provider=req.active_provider,
-        auto_fallback_to_ollama=req.auto_fallback_to_ollama,
-        providers=merged_providers,
-    )
-    ai_settings_svc.save(new_settings)
-    _apply_ai_settings(new_settings)
-
-    return AISettingsResponse(
-        active_provider=new_settings.active_provider,
-        auto_fallback_to_ollama=new_settings.auto_fallback_to_ollama,
-        providers=new_settings.providers,
-        keys_configured={pid: pid in _api_keys for pid in PROVIDER_SPECS if pid != "ollama"},
-    )
-
-
-@app.post("/providers/{provider_id}/key")
-async def set_provider_key(provider_id: str, req: ProviderKeyRequest) -> dict:
-    """Stage an API key in memory so /providers/{id}/models can validate it.
-
-    Deliberately does NOT persist settings, change active_provider, or
-    reconfigure llm_router: a provider may only become active via POST
-    /settings (Save), after its key has passed a list_models() call.
-    """
-    if provider_id not in PROVIDER_SPECS:
-        raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id!r}")
-    if provider_id == "ollama":
-        raise HTTPException(status_code=400, detail="Ollama does not use an API key")
-    _api_keys[provider_id] = req.api_key
-    return {"ok": True}
-
-
-@app.get("/providers/{provider_id}/models")
-async def list_provider_models(provider_id: str) -> list[str]:
-    if provider_id not in PROVIDER_SPECS:
-        raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id!r}")
-    if provider_id == "ollama":
-        raise HTTPException(status_code=400, detail="Ollama models are not managed here — see OLLAMA_MODEL")
-
-    api_key = _api_keys.get(provider_id)
-    if not api_key:
-        raise HTTPException(status_code=400, detail=f"No API key set for provider {provider_id!r}")
-
-    # The model field is irrelevant for list_models() — this client is only
-    # used to call it, never to generate().
-    provider = create_provider(provider_id, api_key=api_key, model="")
-    try:
-        return await provider.list_models()
-    except AuthConfigError as exc:
-        raise HTTPException(status_code=401, detail=str(exc))
-    except TransientProviderError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
 
 
 # ---------------------------------------------------------------------------

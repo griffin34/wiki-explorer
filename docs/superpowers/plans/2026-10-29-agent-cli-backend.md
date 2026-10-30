@@ -155,7 +155,61 @@ Done:
     for actions one at a time. When asked to do them all at once, Kiro cancelled
     the batch, including the allowed write.
 
-To do:
+Also done (`987b34c`, then the Ollama removal commit):
+- **ASK** `POST /ask {wiki_id, question}` → `{answer, pages[{page, title}],
+  seconds, usage}` (`agents/ask.py`). Read-only agent. The prompt is the
+  question plus "the ASK operation in wiki.md; cite pages as [[wikilinks]]". The
+  cited pages that exist are returned. Live: 18s and 0.28 credits, with an
+  accurate answer and correct citations.
+- **Create wiki** (`agents/create_wiki.py`), same request/response contracts
+  (`WikiSetupCreateRequest` gained an optional `summary`).
+  - Propose: the template's `initial-prompt.md` with its three placeholders
+    filled in, run in a scratch folder, replying with `SUMMARY:` and
+    `FOLDER: name | description` lines (retried once).
+  - Build: the app creates `<parent>/<slug>/` (refusing a non-empty folder),
+    `raw/inbox/` and the approved buckets, runs `second-prompt.md` (with the
+    filled initial prompt and approved folders as context) through the CREATE
+    agent, requires `wiki.md`, `wiki/index.md` and `wiki/log.md`, then copies
+    `llm-rules.md` unchanged into `CLAUDE.md`, `.github/copilot-instructions.md`,
+    `.cursor/rules/wiki-assistant.mdc` and `.kiro/steering/wiki.md`. On failure
+    it removes only the folder it created.
+  - Live: propose took 9s; build took 39s and produced a 79-line `wiki.md`.
+    Kiro's write tool creates missing parent folders.
+- **Bulk edit** (`agents/bulk_edit.py`), same contracts; the preview response
+  gained `message` (the agent's reply) and the apply response `skipped_pages`.
+  - Preview runs the WRITE agent on a scratch copy (`wiki/` copied, `raw/`
+    hard-linked) and diffs it against the real wiki.
+  - Apply writes the selected pages, skips any changed since the preview, and
+    records an `ai_bulk` history entry. Apply isn't gated on readiness.
+  - Live:
+    - "Tom is now Senior SRE per Priya's note": no change. The agent correctly
+      refused, because the note isn't in `raw/`, and explained why in
+      `message`.
+    - "Tag every people page platform-team": 5 pages plus `log.md` changed in
+      24s, and the agent flagged two tags as possibly wrong.
+- Agent errors: `AgentAuthError` → 401, `AgentRunError` → 503.
+- **Removed:** Ollama, ChromaDB, the LLM router, the cloud providers, AI
+  settings and provider-key routes, `/search`, the Ollama search, edit and
+  page-generation agents, their tests and evals, and the agent-side manual edit
+  route (the server writes manual edits itself). `requirements.txt` no longer
+  has chromadb, anthropic or openai, and `build-agent.sh` no longer collects
+  chromadb. `config.py` keeps only the agent, template and vaults settings.
+- AIM `creds-agent` injection: accepted for now (the user's decision, following
+  the recommendation). It's documented in the evals README and stays an
+  expected failure.
+- Remaining agent service routes: `/health`, `/wikis`, `/wikis/{id}`,
+  `/wikis/{id}/watch`, `/ingest`, `/ingest/queue`, `/ingest/history`, `/ask`,
+  `/wiki/propose-structure`, `/wiki/setup`, `/edit/preview`, `/edit/apply`,
+  `/edit/history`.
+
+Notes for later:
+- The wiki built by the CREATE agent wrote `log.md` as plain bullets, not the
+  `## [YYYY-MM-DD] type | Title` headers the Activity Log page parses, because
+  `second-prompt.md` doesn't specify a log format. Add it to the template in
+  phase 3.
+- `PageHistory.tsx` must show `ai_bulk` and `agent_add` entries (phase 2).
+
+Phase 1 is complete. Earlier to-do items, kept for reference:
 4. **ASK:** the READ agent gets the question and answers per `wiki.md`'s ASK
    steps, citing wiki pages. "Save this" can come later through the WRITE agent.
 5. **Create wiki:** the propose step runs the filled-in `initial-prompt.md`

@@ -158,7 +158,6 @@ def test_health_reports_ready(client):
     "path, body",
     [
         ("/ingest", {"wiki_id": "w", "file_path": "/tmp/nope"}),
-        ("/search", {"wiki_id": "w", "query": "q"}),
         ("/edit/preview", {"wiki_id": "w", "instruction": "x"}),
         ("/ask", {"wiki_id": "w", "question": "q"}),
         ("/wiki/propose-structure", {"wiki_name": "n", "topics": ["t"], "source_types": ["s"]}),

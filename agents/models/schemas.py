@@ -18,35 +18,6 @@ class IngestRequest(BaseModel):
     file_path: str
 
 
-class IngestQueueItem(BaseModel):
-    wiki_id: str
-    file: str
-    status: str  # "pending" | "processing" | "done" | "error"
-    error: Optional[str] = None
-    wiki_page: Optional[str] = None
-    created_at: str
-
-
-class SearchRequest(BaseModel):
-    wiki_id: str
-    query: str
-    top_k: int = 10
-
-
-class SearchSource(BaseModel):
-    title: str
-    file: str
-    wiki_page: Optional[str] = None
-    excerpt: str
-    score: float
-
-
-class SearchResponse(BaseModel):
-    answer: str
-    sources: list[SearchSource]
-    query_time_ms: int
-
-
 class HealthStatus(BaseModel):
     status: str  # "ok" | "unavailable"
     # True only when the agent CLI is installed and signed in. Clients block
@@ -166,63 +137,3 @@ class AskResponse(BaseModel):
     pages: list[AskPage]  # the cited pages that exist
     seconds: float
     usage: dict = {}  # backend-specific, e.g. {"credits": 0.4}
-
-
-class ManualEditRequest(BaseModel):
-    """Request to apply a manual edit to a single page."""
-    content: str
-    reason: Optional[str] = None
-
-
-class EditHistoryRequest(BaseModel):
-    """Request to get edit history."""
-    wiki_id: str
-    page: Optional[str] = None
-    limit: int = 50
-
-
-class ChangelogEntrySchema(BaseModel):
-    """Schema for a changelog entry."""
-    id: str
-    timestamp: str
-    type: str  # "ai_bulk" | "manual"
-    instruction: Optional[str]
-    changes: list[dict]
-    affected_pages: list[str]
-    user: str
-
-
-# AI provider settings
-
-class ProviderSettings(BaseModel):
-    model: str
-
-
-class AISettings(BaseModel):
-    active_provider: str = "ollama"
-    auto_fallback_to_ollama: bool = True
-    providers: dict[str, ProviderSettings] = {}
-
-
-class AISettingsResponse(BaseModel):
-    """AISettings plus which providers currently have a key set (never the keys themselves)."""
-    active_provider: str
-    auto_fallback_to_ollama: bool
-    providers: dict[str, ProviderSettings]
-    keys_configured: dict[str, bool]
-
-
-class AISettingsUpdateRequest(BaseModel):
-    active_provider: str
-    auto_fallback_to_ollama: bool = True
-    providers: dict[str, ProviderSettings] = {}
-    api_key: Optional[str] = None
-    """If set, updates the in-memory key for `active_provider` for this
-    session (never persisted to disk by the agent itself)."""
-
-
-class ProviderKeyRequest(BaseModel):
-    """Stages an API key for a cloud provider in this session so its model
-    list can be fetched (i.e. the key validated) without committing to that
-    provider. Never changes active_provider or persisted settings."""
-    api_key: str
