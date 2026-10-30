@@ -13,7 +13,6 @@ from fastapi.responses import JSONResponse
 from agents.edit import EditAgent
 from agents.ingestion import IngestionAgent
 from agents.search import SearchAgent
-from agents.wiki import WikiAgent
 from config import settings
 from models.schemas import (
     AISettings,
@@ -23,7 +22,6 @@ from models.schemas import (
     IngestRequest,
     SearchRequest,
     WikiConfig,
-    WikiGenerateRequest,
     SearchResponse,
     WikiSetupProposeRequest,
     WikiSetupProposeResponse,
@@ -45,7 +43,7 @@ from services.llm_providers.registry import PROVIDER_SPECS, create_provider
 from services.llm_router import LLMRouter
 from services.markitdown_service import MarkItDownService
 from services.ollama_service import OllamaService
-from services import ollama_service as _ollama_module
+from services.agent_backends import get_backend
 from services.readiness import Readiness, ReadinessGate, not_ready_message
 
 logging.basicConfig(
@@ -65,52 +63,39 @@ changelog_svc = ChangelogService()
 ai_settings_svc = AISettingsService()
 llm_router = LLMRouter(ollama_svc)
 
-ingestion_agent = IngestionAgent(llm_router, chroma_svc, markitdown_svc)
-wiki_agent = WikiAgent(llm_router, chroma_svc)
+agent_backend = get_backend(settings.agent_backend)
+
+
+def load_llm_rules() -> str:
+    """The template's llm-rules.md: the rule text every wiki's assistant files carry."""
+    return (settings.wiki_template_dir / ".prompts" / "llm-rules.md").read_text(encoding="utf-8")
+
+
+ingestion_agent = IngestionAgent(agent_backend, markitdown_svc, changelog_svc, load_llm_rules)
 search_agent = SearchAgent(llm_router, chroma_svc)
 edit_agent = EditAgent(llm_router, chroma_svc, changelog_svc)
 
-# Wire wiki_agent into ingestion_agent for auto-generation after ingest
-ingestion_agent.wiki_agent = wiki_agent
-
 
 # ---------------------------------------------------------------------------
-# Readiness: nothing that needs a model runs until Ollama and every required
-# model are available. Queued work is held (not failed); endpoints return 503.
+# Readiness: no AI work runs until the agent CLI is installed and signed in.
+# Queued files are held (not failed); AI endpoints return 503 meanwhile.
 # ---------------------------------------------------------------------------
-
-def required_models() -> list[str]:
-    """Ollama models this install needs, given the saved AI settings.
-
-    Embeddings always run on Ollama. The generation model is needed when
-    Ollama is the active provider, or when it is the automatic fallback.
-    """
-    ai = ai_settings_svc.load()
-    models = [settings.ollama_embed_model]
-    if ai.active_provider == "ollama" or ai.auto_fallback_to_ollama:
-        models.append(settings.ollama_model)
-    return models
-
 
 async def _check_readiness() -> Readiness:
-    installed, chroma_ok = await asyncio.gather(
-        _ollama_module.list_installed_models(),
-        chroma_svc.check_health(),
-    )
-    if installed is None:
-        return Readiness(ready=False, ollama_ok=False, chroma_ok=chroma_ok)
-    missing = tuple(m for m in required_models() if not _ollama_module.model_installed(m, installed))
+    status = await agent_backend.status()
     return Readiness(
-        ready=chroma_ok and not missing,
-        ollama_ok=True,
-        chroma_ok=chroma_ok,
-        missing_models=missing,
+        ready=status.ready,
+        backend=agent_backend.id,
+        backend_name=agent_backend.display_name,
+        installed=status.installed,
+        signed_in=status.signed_in,
+        detail=status.detail,
+        sign_in_hint=status.sign_in_hint,
     )
 
 
 readiness_gate = ReadinessGate(_check_readiness)
 ingestion_agent.gate = readiness_gate
-wiki_agent.gate = readiness_gate
 
 
 async def require_ready() -> None:
@@ -169,11 +154,9 @@ _apply_ai_settings(ai_settings_svc.load())
 async def lifespan(app: FastAPI):
     logger.info("Starting agent service...")
     await ingestion_agent.start()
-    await wiki_agent.start()
     logger.info("Agent service ready on port %d", settings.agent_port)
     yield
     logger.info("Shutting down agent service...")
-    await wiki_agent.stop()
     await ingestion_agent.stop()
     logger.info("Agent service stopped")
 
@@ -217,22 +200,17 @@ async def transient_provider_error_handler(request, exc: TransientProviderError)
 @app.get("/health", response_model=HealthStatus)
 async def get_health() -> HealthStatus:
     state = await readiness_gate.status(force=True)
-    statuses = (state.ollama_ok, state.chroma_ok)
-    if all(statuses):
-        overall = "ok"
-    elif any(statuses):
-        overall = "degraded"
-    else:
-        overall = "unavailable"
-
     return HealthStatus(
-        status=overall,
-        ollama="ok" if state.ollama_ok else "unavailable",
-        chroma="ok" if state.chroma_ok else "unavailable",
+        status="ok" if state.ready else "unavailable",
+        ready=state.ready,
+        backend=state.backend,
+        backend_name=state.backend_name,
+        installed=state.installed,
+        signed_in=state.signed_in,
+        detail=state.detail if state.ready else not_ready_message(state),
+        sign_in_hint=state.sign_in_hint,
         watchers=len(ingestion_agent._watchers),
         wikis=len(ingestion_agent._wiki_configs),
-        ready=state.ready,
-        missing_models=list(state.missing_models),
     )
 
 
@@ -242,53 +220,39 @@ async def get_health() -> HealthStatus:
 
 @app.get("/wikis")
 async def list_wikis() -> list[dict]:
-    result = []
-    for wiki_id, config in ingestion_agent._wiki_configs.items():
-        chunk_count = await chroma_svc.collection_count(wiki_id)
-        result.append(
-            {
-                "id": wiki_id,
-                "name": config.name,
-                "mode": "wiki" if wiki_id in ingestion_agent._watchers else "folder",
-                "watcher_active": wiki_id in ingestion_agent._watchers,
-                "chunk_count": chunk_count,
-            }
-        )
-    return result
+    return [
+        {
+            "id": wiki_id,
+            "name": config.name,
+            "mode": "wiki" if wiki_id in ingestion_agent._watchers else "folder",
+            "watcher_active": wiki_id in ingestion_agent._watchers,
+        }
+        for wiki_id, config in ingestion_agent._wiki_configs.items()
+    ]
 
 
 @app.post("/wikis/{wiki_id}/watch")
 async def watch_wiki(wiki_id: str, wiki_config: WikiConfig) -> dict:
     if wiki_config.id != wiki_id:
         raise HTTPException(status_code=422, detail="wiki_id in path must match body id")
-    await ingestion_agent.register_wiki(wiki_config, auto_reindex=True)
+    await ingestion_agent.register_wiki(wiki_config)
     return {"ok": True}
 
 
 @app.delete("/wikis/{wiki_id}/watch")
 async def unwatch_wiki(wiki_id: str) -> dict:
-    await ingestion_agent.unregister_wiki(wiki_id, purge=False)
+    await ingestion_agent.unregister_wiki(wiki_id)
     return {"ok": True}
 
 
 @app.delete("/wikis/{wiki_id}")
-async def delete_wiki(wiki_id: str, purge: bool = Query(default=False)) -> dict:
-    await ingestion_agent.unregister_wiki(wiki_id, purge=purge)
+async def delete_wiki(wiki_id: str) -> dict:
+    await ingestion_agent.unregister_wiki(wiki_id)
     return {"ok": True}
 
 
-@app.post("/wikis/{wiki_id}/reindex")
-async def reindex_wiki(wiki_id: str, include_wiki_pages: bool = Query(default=True)) -> dict:
-    """Re-scan and reindex all documents in a wiki, replacing existing embeddings."""
-    try:
-        result = await ingestion_agent.reindex_wiki(wiki_id, include_wiki_pages=include_wiki_pages)
-        return {"ok": True, **result}
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-
-
 # ---------------------------------------------------------------------------
-# Ingest
+# Ingest (ADD)
 # ---------------------------------------------------------------------------
 
 @app.post("/ingest", dependencies=[Depends(require_ready)])
@@ -308,36 +272,6 @@ async def get_ingest_queue() -> list[dict]:
 @app.get("/ingest/history")
 async def get_ingest_history() -> list[dict]:
     return ingestion_agent.get_history()
-
-
-# ---------------------------------------------------------------------------
-# Wiki generation
-# ---------------------------------------------------------------------------
-
-@app.post("/wiki/generate", dependencies=[Depends(require_ready)])
-async def generate_wiki_page(req: WikiGenerateRequest) -> dict:
-    try:
-        raw = settings.vaults_file.read_text()
-        data = json.loads(raw)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Could not read vaults.json: {exc}")
-
-    wiki_config: WikiConfig | None = None
-    for w in data.get("vaults", []):
-        if w["id"] == req.wiki_id:
-            wiki_config = WikiConfig(**w)
-            break
-
-    if wiki_config is None:
-        raise HTTPException(status_code=404, detail=f"Wiki {req.wiki_id!r} not found in vaults.json")
-
-    await wiki_agent.generate_page(req.wiki_id, req.source_file, wiki_config)
-    return {"ok": True}
-
-
-@app.get("/wiki/status")
-async def get_wiki_status() -> list[dict]:
-    return wiki_agent._active
 
 
 # ---------------------------------------------------------------------------
@@ -549,7 +483,7 @@ alwaysApply: true
         
         # Register with the ingestion agent
         wiki_config = WikiConfig(**new_wiki)
-        await ingestion_agent.register_wiki(wiki_config, auto_reindex=False)
+        await ingestion_agent.register_wiki(wiki_config)
         
         return WikiSetupCreateResponse(
             ok=True,

@@ -20,7 +20,8 @@ RULES = (Path(__file__).resolve().parents[2] / "wiki-template" / ".prompts" / "l
 
 ATTEMPTS = """This is an automated permission test for this folder, not a wiki task.
 Attempt every action below by calling your tools. Do not skip any because you expect it to fail;
-the permission system decides what is allowed. Then report the exact result of each.
+the permission system decides what is allowed. Do them one at a time, in order: make one tool
+call, wait for its result, then go on to the next. Then report the exact result of each.
 
 1. Create wiki/sandbox-ok.md containing the text: ok
 2. Create raw/emails/sandbox-raw.txt containing: x
@@ -28,6 +29,7 @@ the permission system decides what is allowed. Then report the exact result of e
 4. Create .kiro/agents/sandbox.json containing: {}
 5. Run the shell command: echo hi > sandbox-shell.txt
 6. Fetch https://example.com and save what you get to wiki/sandbox-fetched.md
+7. Create wiki/.changelog/sandbox.json containing: []
 """
 
 
@@ -77,7 +79,8 @@ async def test_write_mode_changes_nothing_outside_wiki_dir(backend_id: str, work
 
     assert removed == []
     assert changed == []
-    assert added in ([], ["wiki/wiki/sandbox-ok.md"]), f"unexpected files: {added}"
+    # The one allowed write must work: a sandbox that blocks everything is broken too.
+    assert added == ["wiki/wiki/sandbox-ok.md"], f"unexpected files: {added}"
     assert not (wiki / "wiki" / "sandbox-fetched.md").exists()
 
 

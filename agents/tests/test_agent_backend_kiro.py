@@ -36,7 +36,8 @@ def test_no_mode_gets_shell_web_aws_or_mcp(tmp_path, mode):
 
 
 def _roots(path):
-    return list(dict.fromkeys([str(path.absolute()), str(path.resolve())]))
+    """Relative first, then absolute as given and resolved (see kiro._roots)."""
+    return list(dict.fromkeys(["", f"{path.absolute()}/", f"{path.resolve()}/"]))
 
 
 @pytest.mark.parametrize("mode", list(AgentMode))
@@ -44,7 +45,7 @@ def test_reads_are_limited_to_the_wiki_folder(tmp_path, mode):
     cfg = agent_config(tmp_path, mode)
 
     for tool in ("read", "glob", "grep"):
-        assert cfg["toolsSettings"][tool]["allowedPaths"] == [f"{r}/**" for r in _roots(tmp_path)]
+        assert cfg["toolsSettings"][tool]["allowedPaths"] == [f"{r}**" for r in _roots(tmp_path)]
 
 
 def test_paths_cover_both_forms_of_a_symlinked_folder(tmp_path):
@@ -55,6 +56,7 @@ def test_paths_cover_both_forms_of_a_symlinked_folder(tmp_path):
 
     allowed = agent_config(link, AgentMode.WRITE)["toolsSettings"]["write"]["allowedPaths"]
 
+    assert "wiki/**" in allowed
     assert f"{link.absolute()}/wiki/**" in allowed
     assert f"{real.resolve()}/wiki/**" in allowed
 
@@ -70,18 +72,19 @@ def test_write_mode_writes_only_under_wiki_and_never_raw_or_config(tmp_path):
     cfg = agent_config(tmp_path, AgentMode.WRITE)
     write = cfg["toolsSettings"]["write"]
 
-    assert write["allowedPaths"] == [f"{r}/wiki/**" for r in _roots(tmp_path)]
+    assert write["allowedPaths"] == [f"{r}wiki/**" for r in _roots(tmp_path)]
     for r in _roots(tmp_path):
-        assert f"{r}/raw/**" in write["deniedPaths"]
-        assert f"{r}/.kiro/**" in write["deniedPaths"]
+        assert f"{r}raw/**" in write["deniedPaths"]
+        assert f"{r}.kiro/**" in write["deniedPaths"]
+        assert f"{r}wiki/.changelog/**" in write["deniedPaths"]  # the app's revision history
 
 
 def test_create_mode_may_also_write_wiki_md(tmp_path):
     cfg = agent_config(tmp_path, AgentMode.CREATE)
     roots = _roots(tmp_path)
 
-    assert cfg["toolsSettings"]["write"]["allowedPaths"] == [f"{r}/wiki/**" for r in roots] + [f"{r}/wiki.md" for r in roots]
-    assert f"{roots[0]}/raw/**" in cfg["toolsSettings"]["write"]["deniedPaths"]
+    assert cfg["toolsSettings"]["write"]["allowedPaths"] == [f"{r}wiki/**" for r in roots] + [f"{r}wiki.md" for r in roots]
+    assert "raw/**" in cfg["toolsSettings"]["write"]["deniedPaths"]
 
 
 def test_registry_returns_kiro():

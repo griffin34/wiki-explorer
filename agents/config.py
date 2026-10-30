@@ -26,6 +26,20 @@ class Settings(BaseSettings):
     agent_port: int = 8000
     express_url: str = "http://localhost:3001"
 
+    # Agent CLI that does the AI work, run headlessly in the wiki folder
+    # (services/agent_backends/). Env: AGENT_BACKEND, AGENT_TIMEOUT, ...
+    agent_backend: str = "kiro"
+    agent_timeout: int = 900  # seconds for one ADD, ASK or create run
+    agent_file_timeout: int = 300  # seconds for deciding where an inbox file goes
+
+    # The wiki template (prompts and rule files). Electron sets WIKI_TEMPLATE_DIR.
+    wiki_template_dir: Path = Path(__file__).parent.parent / "wiki-template"
+
+    @field_validator("wiki_template_dir", mode="before")
+    @classmethod
+    def _coerce_wiki_template_dir(cls, v: object) -> Path:
+        return Path(v) if v else Path(__file__).parent.parent / "wiki-template"
+
     # Vaults registry — resolved relative to this file's parent at import time
     vaults_file: Path = Path(__file__).parent.parent / "data" / "vaults.json"
 

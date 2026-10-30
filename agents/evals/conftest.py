@@ -22,7 +22,6 @@ import pytest_asyncio
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from agents.search import SearchAgent
-from agents.wiki import WikiAgent
 from models.schemas import SearchResponse, SearchSource, WikiConfig
 from services.chroma_service import ChromaService
 from services.ollama_service import OllamaService
@@ -515,12 +514,6 @@ async def search_agent(
         )
     
     return agent
-
-
-@pytest_asyncio.fixture
-async def wiki_agent(ollama_service, chroma_service) -> WikiAgent:
-    """Create a wiki agent for testing."""
-    return WikiAgent(ollama_service, chroma_service)
 
 
 # ============================================================================

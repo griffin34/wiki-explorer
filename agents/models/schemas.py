@@ -27,11 +27,6 @@ class IngestQueueItem(BaseModel):
     created_at: str
 
 
-class WikiGenerateRequest(BaseModel):
-    wiki_id: str
-    source_file: str
-
-
 class SearchRequest(BaseModel):
     wiki_id: str
     query: str
@@ -53,15 +48,18 @@ class SearchResponse(BaseModel):
 
 
 class HealthStatus(BaseModel):
-    status: str  # "ok" | "degraded" | "unavailable"
-    ollama: str
-    chroma: str
-    watchers: int
-    wikis: int
-    # True only when Ollama and the search index are up AND every required
-    # model is installed. Clients block the UI until this is true.
+    status: str  # "ok" | "unavailable"
+    # True only when the agent CLI is installed and signed in. Clients block
+    # the UI until this is true.
     ready: bool = False
-    missing_models: list[str] = []
+    backend: str = ""  # agent backend id, e.g. "kiro"
+    backend_name: str = ""  # e.g. "Kiro CLI"
+    installed: bool = False
+    signed_in: bool = False
+    detail: str = ""  # human-readable status or the reason it isn't ready
+    sign_in_hint: Optional[str] = None  # e.g. "kiro-cli login"
+    watchers: int = 0
+    wikis: int = 0
 
 
 # Wiki setup (create-wiki workflow)

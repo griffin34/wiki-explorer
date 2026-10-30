@@ -11,12 +11,15 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Readiness:
-    """Whether everything the AI features depend on is available right now."""
+    """Whether the agent CLI the AI features run on is usable right now."""
 
     ready: bool
-    ollama_ok: bool = False
-    chroma_ok: bool = False
-    missing_models: tuple = ()
+    backend: str = ""
+    backend_name: str = ""
+    installed: bool = False
+    signed_in: bool = False
+    detail: str = ""
+    sign_in_hint: Optional[str] = None
 
 
 CheckFn = Callable[[], Awaitable[Readiness]]
@@ -24,24 +27,22 @@ CheckFn = Callable[[], Awaitable[Readiness]]
 
 def not_ready_message(state: Readiness) -> str:
     """Human-readable reason, safe to show in the UI or an HTTP error."""
-    if not state.ollama_ok:
-        return "Ollama is not running yet. AI features are unavailable until it is."
-    if state.missing_models:
-        models = ", ".join(state.missing_models)
-        return f"Still downloading AI models ({models}). Try again once setup finishes."
-    if not state.chroma_ok:
-        return "The search index is still starting. Try again in a moment."
-    return "AI services are still starting. Try again in a moment."
+    name = state.backend_name or "The AI agent"
+    if not state.installed:
+        return f"{name} is not installed. {state.sign_in_hint or ''}".strip()
+    if not state.signed_in:
+        hint = f" Sign in with `{state.sign_in_hint}`." if state.sign_in_hint else ""
+        return f"{name} is not signed in.{hint}"
+    return state.detail or "AI services are still starting. Try again in a moment."
 
 
 class ReadinessGate:
     """Single answer to "can the AI features run yet?".
 
-    Ingestion and page generation wait on it instead of failing, so files
-    dropped before the models finish downloading stay pending and are
-    processed automatically afterwards. A ready result is cached briefly so a
-    busy queue doesn't poll Ollama for every item; a not-ready result is never
-    cached longer than one poll.
+    Ingestion waits on it instead of failing, so files dropped before the agent
+    CLI is installed or signed in stay pending and are processed automatically
+    afterwards. A ready result is cached briefly so a busy queue doesn't check
+    the CLI for every item; a not-ready result is never cached longer than one poll.
     """
 
     def __init__(
@@ -71,7 +72,7 @@ class ReadinessGate:
             state = await self._check()
         except Exception as exc:  # a failing probe means "not ready", never a crash
             logger.warning("Readiness check failed: %s", exc)
-            state = Readiness(ready=False)
+            state = Readiness(ready=False, detail="Could not check the AI agent.")
         self._cached = state
         self._cached_at = now
         return state

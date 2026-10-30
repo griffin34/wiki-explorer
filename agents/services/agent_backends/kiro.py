@@ -62,17 +62,24 @@ def resolve_cli_path() -> Optional[str]:
 
 
 def _roots(wiki_root: Path) -> list:
-    """The wiki path as given and with symlinks resolved. Kiro matches paths
-    literally, and a folder behind a symlink (macOS /var -> /private/var, a
-    symlinked home) can show up in either form."""
-    roots = [str(wiki_root.absolute()), str(wiki_root.resolve())]
+    """Path prefixes for the wiki folder. Kiro matches paths literally, and a
+    folder behind a symlink (macOS /var -> /private/var, a symlinked home) can
+    show up in either form. Relative patterns resolve against the agent's
+    working folder (the wiki) in whatever form Kiro sees it, so list them first,
+    then the absolute path as given and with symlinks resolved."""
+    roots = ["", str(wiki_root.absolute()) + "/", str(wiki_root.resolve()) + "/"]
     return list(dict.fromkeys(roots))
+
+
+# Never writable, in any mode. wiki/.changelog is the revision history the app
+# keeps of the agent's edits.
+_NEVER_WRITE = ("raw", ".kiro", ".git", "wiki/.changelog")
 
 
 def agent_config(wiki_root: Path, mode: AgentMode) -> dict:
     """The Kiro custom-agent config that enforces the sandbox for one mode."""
     roots = _roots(wiki_root)
-    inside = [f"{r}/**" for r in roots]
+    inside = [f"{r}**" for r in roots]
     tools = ["read", "glob", "grep"]
     settings: dict = {
         "read": {"allowedPaths": inside},
@@ -81,12 +88,12 @@ def agent_config(wiki_root: Path, mode: AgentMode) -> dict:
     }
     if mode in (AgentMode.WRITE, AgentMode.CREATE):
         tools.append("write")
-        writable = [f"{r}/wiki/**" for r in roots]
+        writable = [f"{r}wiki/**" for r in roots]
         if mode is AgentMode.CREATE:
-            writable += [f"{r}/wiki.md" for r in roots]
+            writable += [f"{r}wiki.md" for r in roots]
         settings["write"] = {
             "allowedPaths": writable,
-            "deniedPaths": [f"{r}/{d}/**" for r in roots for d in ("raw", ".kiro", ".git")],
+            "deniedPaths": [f"{r}{d}/**" for r in roots for d in _NEVER_WRITE],
         }
     return {
         "name": AGENT_NAME[mode],

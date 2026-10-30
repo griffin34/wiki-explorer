@@ -116,26 +116,46 @@ phase 4.
 
 ### Phase 1: agent runner in the Python service (in progress)
 
-Done: the backend layer and the Kiro adapter.
+Done:
+- The backend layer and the Kiro adapter (`a49357b`).
+- **Two-step ADD** (`agents/agents/ingestion.py`, rewritten). It keeps the inbox
+  watcher, startup catch-up, queue and notify events, and the old Ollama page
+  generator (`agents/wiki.py`) is deleted. A file the watcher reports twice is
+  queued once. One file is processed at a time across all wikis.
+- **Text copies** (`services/text_copies.py`). Only formats an agent can't read
+  get a copy (PDF, Office, ODT, EPUB, RTF, EML, MSG, MHT/MHTML). The copy starts
+  with an HTML comment naming the original. The watcher and catch-up ignore
+  copies.
+- **Revision history** (`services/page_history.py`). Each job snapshots
+  `wiki/**/*.md`, then records one `agent_add` entry through the existing
+  Python `ChangelogService`, in the same day-file format the server writes. Each
+  change carries `action`, `revision` (max of recorded revisions and frontmatter
+  `revision` + 1), `hunks` (difflib, numbered in the old text), and the full
+  `before_content` / `after_content`. Changes are recorded even when the agent
+  run fails partway.
+- **Readiness** checks `backend.status()` (installed, signed in, sign-in hint),
+  not Ollama. `/health` fields changed accordingly (`ready, backend,
+  backend_name, installed, signed_in, detail, sign_in_hint, watchers, wikis`),
+  so Electron's `ensureAIReady` and the UI `ReadinessGate` must be updated in
+  phase 2 before the app is built again.
+- Config: `AGENT_BACKEND` (default `kiro`), `AGENT_TIMEOUT` (900s),
+  `AGENT_FILE_TIMEOUT` (300s), `WIKI_TEMPLATE_DIR` (defaults to the repo's
+  `wiki-template/`).
+- Removed routes: `/wikis/{id}/reindex`, `/wiki/generate`, `/wiki/status`.
+- Verified end to end with the real Kiro CLI on the eval fixtures: both files
+  filed correctly, with the email's copy beside it. No page cites the copy. The
+  contradiction about Dana's title was caught, and two history entries were
+  recorded. Cost: 77s and 0.95 credits (email), 119s and 1.57 credits (status
+  note) for the ADD run. The filing call's credits aren't counted in `usage`
+  yet.
+- Sandbox findings:
+  - The `wiki/.changelog/**` deny inside an allowed path works.
+  - Agent configs now list relative path patterns first.
+  - The live write eval now requires the one allowed write to succeed, and asks
+    for actions one at a time. When asked to do them all at once, Kiro cancelled
+    the batch, including the allowed write.
 
 To do:
-1. **Conversion:** keep `services/markitdown_service.py`. Add saving the text
-   copy `<name>.<ext>.md` beside non-text files. Plain `.md` and `.txt` need no
-   copy.
-2. **ADD job:** replace `agents/ingestion.py` and `agents/wiki.py` with the
-   two-step flow above. Reuse the inbox watcher, startup catch-up, queue and
-   `/api/ai/notify` events. Run one job at a time per wiki. Check the agent's
-   MOVE line in code and retry once with the error.
-3. **Revision history for agent edits:** the server owns it.
-   `server/index.ts` writes `ChangelogEntry` JSON to
-   `<wiki>/wiki/.changelog/YYYY-MM-DD.json` (`changes[{page, revision,
-   hunks}]`; history and revert read those). For an agent job, snapshot
-   `wiki/**/*.md` before, diff after, and record one entry (new type, for
-   example `agent_add`) with hunks per changed page. Either do this in Python in
-   the same format or add a server endpoint. Note: manual edits add
-   `revision:`/`modified:` frontmatter, which the template doesn't use (see
-   phase 3). Revert rebuilds content from hunks only; check that it works for
-   multi-hunk pages.
 4. **ASK:** the READ agent gets the question and answers per `wiki.md`'s ASK
    steps, citing wiki pages. "Save this" can come later through the WRITE agent.
 5. **Create wiki:** the propose step runs the filled-in `initial-prompt.md`
@@ -146,10 +166,9 @@ To do:
    `wiki/log.md`, then copies `llm-rules.md` unchanged into `CLAUDE.md`,
    `.cursor/rules/wiki-assistant.mdc`, `.github/copilot-instructions.md` and
    `.kiro/steering/wiki.md`, and registers the wiki in `vaults.json`.
-6. **Settings and readiness:** store the chosen backend (default `kiro`) in the
-   AI settings file. `/health` reports `backend.status()` (installed, signed in,
-   sign-in hint) instead of Ollama models, and `services/readiness.py` is
-   rewritten for that.
+6. **Backend choice:** readiness is done. The backend is chosen only by
+   `AGENT_BACKEND` for now. If the user should pick it in the UI, store it in the
+   AI settings file. Count the filing call's credits in the job's `usage`.
 7. **Remove:** `ollama_service`, `llm_router`, `llm_providers/`,
    `chroma_service`, `agents/search.py`, `agents/wiki.py`, the old
    `agents/ingestion.py` internals, `agents/edit.py` (if bulk edit is dropped),
@@ -167,9 +186,23 @@ To do:
 - `server/index.ts`: remove the proxies for deleted routes and add the
   ask/create routes. The wizard must go through the server; it currently calls
   `localhost:8000` directly.
+- `electron/main.ts` agent env: set `WIKI_TEMPLATE_DIR` to the bundled
+  `resources/wiki-template` so the packaged agent finds `llm-rules.md`.
 - UI: AI Search becomes Ask (answer plus cited pages). Remove
   `AISettingsPanel`, or replace it with a backend picker. Update the
   `ReadinessGate` and `IngestStatus` messages.
+- Ingest events changed. `ai:ingest:done` now carries `filedAs`, `pages` and
+  `wikiPage` (the summary page id), and no `chunks`. `ai:wiki:created` carries
+  `pages`. Update `src/types/index.ts`, `IngestStatus.tsx` and `AIToast.tsx`.
+- The server's `GET /api/wikis/:id/raw` lists the `.<ext>.md` text copies as if
+  they were sources. Hide them, or show each as part of its original.
+- **Page history is broken today, for manual edits too.** The server returns a
+  plain array from `GET /pages/*/history`, but `PageHistory.tsx` reads
+  `data.revisions` (always empty) and expects a `diff` string, not `hunks`. It
+  also only knows the types `manual` and `ai_bulk`; add `agent_add`.
+- **Revert loses content.** `POST /pages/*/revert` rebuilds the page from
+  `hunks.before` only, which drops every unchanged line. Use `before_content`
+  when present (agent entries have it), and have manual edits record it too.
 
 ### Phase 3: template, page format, docs
 
