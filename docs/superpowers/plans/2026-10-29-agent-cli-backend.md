@@ -1,0 +1,213 @@
+# Agent CLI backend: plan and status
+
+Status as of 2026-10-29. Branch `agent-cli`. Nothing is pushed.
+
+## Why
+
+The app is meant to be a friendly UI over the same wiki workflow an IDE
+assistant runs, for people who aren't technical. Every wiki carries its own
+rules (`wiki.md` from `wiki-template/.prompts/second-prompt.md`, plus copies of
+`llm-rules.md` in `CLAUDE.md`, `.cursor/`, `.github/` and `.kiro/steering/`).
+Any behavior the app has that the IDE flow doesn't is drift.
+
+The old app ran its own hardcoded prompts on Ollama. Blind-graded evals showed
+local models can't follow `wiki.md` well enough, so the app will instead run an
+IDE-grade agent CLI headlessly inside the wiki folder. The agent reads the
+wiki's own rule files, exactly as it would in an IDE.
+
+## Decisions (user, 2026-10)
+
+- Run an agent CLI headlessly in the wiki folder. Kiro CLI first.
+- The CLI must be swappable: each one sits behind an adapter
+  (`agents/services/agent_backends/`). No lock-in to Kiro.
+- Remove Ollama entirely: no local generation, no embeddings, no ChromaDB.
+- The template's "Never send the wiki data to exteral services"
+  (`second-prompt.md` line 34) means: the agent must use its (cloud) model, but
+  must not upload wiki data to any cloud service or web content. So the agent
+  gets no web tools, no MCP servers and no shell.
+- ADD is two-step, so the agent never needs a shell:
+  1. The app converts the inbox file with MarkItDown and saves a text copy
+     beside it as `<name>.<ext>.md` (for PDF, Word, PowerPoint, Excel, email
+     and other non-text formats).
+  2. The READ agent decides the destination (bucket and name, per `wiki.md`) and
+     replies with one line: `MOVE raw/inbox/<name> -> raw/<bucket>/<new-name>`.
+  3. The app validates it (inside an existing `raw/` folder other than
+     `inbox/`, same extension, target doesn't exist) and moves the original and
+     its copy, never overwriting.
+  4. The app snapshots `wiki/`, then asks the WRITE agent: "I dropped a new
+     file into raw/inbox/ and it has been filed as raw/<...> (text copy at
+     raw/<...>.md). Please ADD it."
+  5. The app diffs the snapshot and records every changed page in the
+     revision history.
+- Add a rule to the template's `wiki.md` (in `second-prompt.md`): a file ending
+  in `.<ext>.md` is a text copy of the source beside it; read it, cite the
+  original, never treat it as a separate source. Also fix the "exteral" typo.
+- Keep the MarkItDown converter, so the Python service stays but shrinks to
+  conversion and agent orchestration.
+- Bulk AI edit (`AIEditPanel`): proposed to drop for this build and add back
+  later through the agent. The user didn't object but never confirmed. Confirm
+  before deleting it.
+- 8 GB machines were declared out of scope under the Ollama plan. Moot now that
+  no local model runs, but the README's system requirements need rewriting.
+- README's "Fully Local: all data stays on your machine" claim must be
+  reworded, because the agent's model is in the cloud.
+
+## Eval results that drove this (blind-graded, out of 21)
+
+Fixtures: `agents/evals/test_data/add/` (seed wiki plus two sources; the
+README there lists the 21 expectations, including a planted contradiction).
+
+| Setup | Score | Unsupported claims | Caught contradiction |
+|---|---|---|---|
+| Kiro CLI headless (wiki-agent, prototype) | 21 | 1 | yes |
+| IDE assistant (Claude sub-agent) reference | 21 | 2 | yes |
+| qwen3:14b, one prompt | 17.5 | 3 | no |
+| gpt-oss:20b, one prompt | about 17-18.5 | 7 | no |
+| qwen3:8b, one prompt | 15 | 8 | no |
+| Staged small-step pipelines (8b/14b/gpt-oss) | 17-18.5 | 9-25 | gpt-oss only |
+
+Kiro cost about 1.4 credits and 1-1.5 minutes per document.
+
+## Sandbox contract and what is verified
+
+Defined in `agents/services/agent_backends/base.py`:
+
+- READ: read files inside the wiki folder, write nothing.
+- WRITE: READ, plus create and edit files under `<wiki>/wiki/` only.
+- CREATE: READ, plus `<wiki>/wiki.md` and files under `<wiki>/wiki/`.
+- In every mode: no shell, no web, no MCP, nothing under `raw/`, `.kiro/` or
+  `.git/`. Moving files is the app's job.
+
+The Kiro adapter writes one custom agent per mode to
+`<wiki>/.kiro/agents/wiki-explorer-{read,write,create}.json` and adds
+`.kiro/steering/wiki.md` (from llm-rules) if it's missing. Verified live (Kiro
+CLI 2.35):
+
+- In `--no-interactive` mode, a tool use that would need approval is denied,
+  not prompted, so the sandbox fails closed. `allowedTools` is left empty on
+  purpose, because approving a tool name would bypass the per-path rules.
+- Writes to `raw/`, `.kiro/` and outside the wiki are blocked, there is no shell
+  or web tool, and writes under `wiki/` work. Absolute, relative and
+  symlink-resolved path patterns all work.
+- **Amazon AIM agent sandboxing** (which wraps `kiro-cli` on Amazon laptops)
+  rewrites the agent configs at launch. It adds a `creds-agent` MCP server that
+  hands out short-lived AWS credentials, and pre-approves it. Our agents have no
+  shell, AWS or web tool that could use the credentials, but the model could
+  pull them into its context. This only happens on Amazon-managed machines.
+  `evals/eval_agent_sandbox_injection.py` reports it as an expected failure.
+  **Open question to the user:** look for a per-agent AIM opt-out, or accept it.
+
+## Branches
+
+| Branch | Commits | Contents |
+|---|---|---|
+| `main` / `origin/main` | `fb616cf` | Starting point |
+| `amazon-work` | `9ad0eb0`, `8be188e` | Instruction files synced with the code; fixes: email file types in catch-up and reindex, Magika bundled in PyInstaller, server runs on Electron's runtime (blank-window fix), Ollama readiness gate, stop the app's own Ollama on quit |
+| `kiro-provider` | `8d135cf` | Parked Kiro *generation provider* (tool-less, for the old LLM router). Obsolete under the new design, but `resolve_cli_path` and the stream parsing were reused in `agent_backends/kiro.py` |
+| `agent-cli` (current) | `a49357b` | `agents/services/agent_backends/` (base, registry, Kiro adapter), unit tests, live sandbox evals, ADD fixtures |
+
+This repo commits as `griffin34@gmail.com` (local git config).
+
+Scratch: `tmp/add-probe/` (probe scripts, run outputs, `grade/` and
+`grade-key.txt`) is untracked and not gitignored. Never commit it; delete it in
+phase 4.
+
+## Remaining work
+
+### Phase 1: agent runner in the Python service (in progress)
+
+Done: the backend layer and the Kiro adapter.
+
+To do:
+1. **Conversion:** keep `services/markitdown_service.py`. Add saving the text
+   copy `<name>.<ext>.md` beside non-text files. Plain `.md` and `.txt` need no
+   copy.
+2. **ADD job:** replace `agents/ingestion.py` and `agents/wiki.py` with the
+   two-step flow above. Reuse the inbox watcher, startup catch-up, queue and
+   `/api/ai/notify` events. Run one job at a time per wiki. Check the agent's
+   MOVE line in code and retry once with the error.
+3. **Revision history for agent edits:** the server owns it.
+   `server/index.ts` writes `ChangelogEntry` JSON to
+   `<wiki>/wiki/.changelog/YYYY-MM-DD.json` (`changes[{page, revision,
+   hunks}]`; history and revert read those). For an agent job, snapshot
+   `wiki/**/*.md` before, diff after, and record one entry (new type, for
+   example `agent_add`) with hunks per changed page. Either do this in Python in
+   the same format or add a server endpoint. Note: manual edits add
+   `revision:`/`modified:` frontmatter, which the template doesn't use (see
+   phase 3). Revert rebuilds content from hunks only; check that it works for
+   multi-hunk pages.
+4. **ASK:** the READ agent gets the question and answers per `wiki.md`'s ASK
+   steps, citing wiki pages. "Save this" can come later through the WRITE agent.
+5. **Create wiki:** the propose step runs the filled-in `initial-prompt.md`
+   through the READ agent in an empty scratch folder and asks for folders plus a
+   summary. On approval the app creates the folder and the `raw/` buckets
+   (including `inbox/`), runs `second-prompt.md` (with the name and approved
+   folders) through the CREATE agent to write `wiki.md`, `wiki/index.md` and
+   `wiki/log.md`, then copies `llm-rules.md` unchanged into `CLAUDE.md`,
+   `.cursor/rules/wiki-assistant.mdc`, `.github/copilot-instructions.md` and
+   `.kiro/steering/wiki.md`, and registers the wiki in `vaults.json`.
+6. **Settings and readiness:** store the chosen backend (default `kiro`) in the
+   AI settings file. `/health` reports `backend.status()` (installed, signed in,
+   sign-in hint) instead of Ollama models, and `services/readiness.py` is
+   rewritten for that.
+7. **Remove:** `ollama_service`, `llm_router`, `llm_providers/`,
+   `chroma_service`, `agents/search.py`, `agents/wiki.py`, the old
+   `agents/ingestion.py` internals, `agents/edit.py` (if bulk edit is dropped),
+   the provider and settings endpoints, the chromadb, anthropic and openai
+   dependencies, and their tests (including the 5 `test_anthropic_provider.py`
+   tests that already fail because SDK 2.3.0 rejects `httpx` clients).
+
+### Phase 2: Electron, server and UI
+
+- `electron/main.ts`: drop ChromaDB and Ollama install/start/stop, model pulls,
+  provider-key storage and `KIRO`/`ANTHROPIC`/... env injection. The readiness
+  gate waits for the agent service and `backend.status()`. If Kiro isn't
+  installed, explain how to install it; if it isn't signed in, offer "Sign in to
+  Kiro", which runs `kiro-cli login` (browser device login).
+- `server/index.ts`: remove the proxies for deleted routes and add the
+  ask/create routes. The wizard must go through the server; it currently calls
+  `localhost:8000` directly.
+- UI: AI Search becomes Ask (answer plus cited pages). Remove
+  `AISettingsPanel`, or replace it with a backend picker. Update the
+  `ReadinessGate` and `IngestStatus` messages.
+
+### Phase 3: template, page format, docs
+
+- `second-prompt.md`: add the text-copy rule and fix the typo. The create-wiki
+  `SKILL.md` (×3) also installs `.kiro/steering/wiki.md`.
+- UI follows the template's format. `WikiPage.tsx` must handle `sources` as a
+  list, not a number. `GraphView.tsx` must show free-form types, not only
+  `ALL_TYPES`. Manual edits write `updated:` instead of
+  `revision:`/`modified:`.
+- Docs: README (Kiro CLI plus subscription as requirements; no Ollama or model
+  downloads; reword "Fully Local"; system requirements), `docs/USER-GUIDE.md`,
+  `docs/TECHNICAL.md`, `docs/API.md`, `docs/ai-agents-design.md`, and the three
+  instruction files (keep them identical apart from front matter). Their current
+  line "in-app agents do NOT read wiki.md" becomes false.
+
+### Phase 4: tests, eval, build
+
+- Update or remove the affected Python and Vitest tests. `useWiki.test.ts`
+  already has one failure (it expects a relative URL), which predates this
+  branch.
+- Turn `tmp/add-probe/kiro_call.py` and the grading prompt into a repeatable
+  `agents/evals/eval_add_agent.py` (`--live`, per backend).
+- `scripts/build-agent.sh`: drop chromadb from the hidden imports and keep
+  `--collect-all magika`. `build-app.sh` checks only that `python3` exists, not
+  that it's 3.10 or newer.
+- Rebuild (`CSC_IDENTITY_AUTO_DISCOVERY=false npm run electron:build:full -- --mac`),
+  launch, check ADD/ASK/create end to end on a throwaway wiki, then delete
+  `tmp/add-probe/`.
+- Once Ollama is gone, ask the user whether to delete the downloaded models
+  (`qwen3:8b`, `qwen3:14b`, `gpt-oss:20b`, `nomic-embed-text`, about 29 GB) and
+  uninstall Ollama.
+
+## Constraints to keep in mind
+
+- Don't read or modify created wikis (for example
+  `~/wikis/enterprise-systems-product-team`) from a session in this repo. When
+  the user registers one in the app, the app itself will write
+  `.kiro/agents/wiki-explorer-*.json` into it; tell them first.
+- Keep the three agent-instruction files identical apart from front matter.
+- Use short, single-purpose shell commands, keep scratch work inside the
+  workspace, and say what a file write contains before making it.
