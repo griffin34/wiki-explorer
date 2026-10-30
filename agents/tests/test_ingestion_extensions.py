@@ -62,6 +62,7 @@ async def test_inbox_catchup_enqueues_sources_but_not_copies(tmp_path, monkeypat
     for name in ("thread.eml", "thread.eml.md", "outlook.msg", "page.mhtml", "notes.txt", ".DS_Store", "pic.png"):
         (inbox / name).write_text("x")
     agent = _agent()
+    agent._open_wiki = "w1"  # catch-up only queues files for the open wiki
 
     await agent._inbox_catchup("w1", inbox)
 

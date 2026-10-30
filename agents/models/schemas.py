@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class WikiConfig(BaseModel):
@@ -16,6 +16,11 @@ class WikiConfig(BaseModel):
 class IngestRequest(BaseModel):
     wiki_id: str
     file_path: str
+
+
+class OpenWikiRequest(BaseModel):
+    """Opening or closing a wiki. `session` identifies the view that opened it."""
+    session: str = Field(min_length=1, max_length=100)
 
 
 class HealthStatus(BaseModel):

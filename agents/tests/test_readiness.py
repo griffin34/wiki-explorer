@@ -99,6 +99,7 @@ async def test_ingestion_queue_holds_files_as_pending_until_ready(tmp_path):
     agent = IngestionAgent(MagicMock(), MagicMock(), MagicMock(), lambda: "rules")
     agent.gate = ReadinessGate(check, poll_interval=0.01)
     agent._process_file = AsyncMock()
+    agent._open_wiki = "w1"  # only the open wiki's jobs run
     doc = tmp_path / "a.txt"
     doc.write_text("x")
 

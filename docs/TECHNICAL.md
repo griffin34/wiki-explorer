@@ -106,8 +106,13 @@ under `.kiro/`.
      into `error`, which the UI reads. If the service isn't running, the server
      answers 503 `Agent service not running`.
    - When a wiki is added or removed, the server tells the agent service
-     (`POST /wikis/{id}/watch`, `DELETE /wikis/{id}`). The agent service also
-     watches `vaults.json` and keeps its list in sync.
+     (`POST /wikis/{id}/register`, `DELETE /wikis/{id}`). The agent service also
+     watches `vaults.json` and keeps its list in sync. Registering starts no AI
+     work.
+   - Only the wiki the user has open gets AI work. `Layout.tsx` calls
+     `useOpenWiki()`, which posts `/api/ai/wikis/:id/open` when a wiki is shown
+     and `/close` when the user leaves it or closes the window. Opening one wiki
+     closes any other.
    - The agent service posts progress events to `POST /api/ai/notify` at
      `EXPRESS_URL`. The server broadcasts them to every WebSocket client.
 3. **Agent service ↔ agent CLI**
@@ -141,7 +146,7 @@ The template (`wiki-template/.prompts/second-prompt.md`) defines this layout:
 ├── .cursor/rules/wiki-assistant.mdc   # llm-rules.md, for Cursor
 ├── .kiro/steering/wiki.md             # llm-rules.md, for Kiro
 ├── raw/
-│   ├── inbox/                         # Landing zone. The agent service watches it.
+│   ├── inbox/                         # Landing zone, watched while the wiki is open
 │   └── <folder>/                      # Filed sources, with any text copies beside them
 └── wiki/
     ├── index.md
@@ -210,9 +215,10 @@ the reason until the agent CLI is installed and signed in.
 | Route | Purpose |
 |-------|---------|
 | `GET /health` | Readiness and the number of watchers and wikis |
-| `GET /wikis` | Registered wikis and whether each has an inbox watcher |
-| `POST /wikis/{id}/watch`, `DELETE /wikis/{id}/watch`, `DELETE /wikis/{id}` | Register or unregister a wiki |
-| `POST /ingest` (gated) | Body `{wiki_id, file_path}`: queue a file for ADD |
+| `GET /wikis` | Registered wikis, which one is open, and whether it has an inbox watcher |
+| `POST /wikis/{id}/register`, `DELETE /wikis/{id}` | Register or unregister a wiki |
+| `POST /wikis/{id}/open`, `POST /wikis/{id}/close` | Body `{session}`: start or stop AI work on a wiki (one open at a time) |
+| `POST /ingest` (gated) | Body `{wiki_id, file_path}`: queue a file for ADD. 409 if the wiki isn't open |
 | `GET /ingest/queue`, `GET /ingest/history` | Pending and running jobs; the last 200 finished jobs (in memory) |
 | `POST /ask` (gated) | ASK |
 | `POST /wiki/propose-structure` (gated), `POST /wiki/setup` (gated) | Create a wiki |
@@ -464,8 +470,10 @@ WRITE agent adds it to the wiki.
                                        ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ 1. Watch and queue (IngestionAgent, agents/agents/ingestion.py)            │
-│   • watchfiles reports the file; a catch-up scan at startup finds files    │
-│     dropped while the app was closed                                       │
+│   • Only for the open wiki. Opening it starts a watchfiles watcher and a   │
+│     catch-up scan for files already in the inbox (dropped on its card, or  │
+│     while the app was closed). Leaving it stops the watcher and drops its  │
+│     queued jobs; a running job finishes                                    │
 │   • The watcher and the catch-up scan queue only SUPPORTED_EXTENSIONS: no  │
 │     images, hidden files or text copies                                    │
 │   • One queue for all wikis, one file at a time                            │
@@ -579,7 +587,8 @@ both produce the same wiki.
                                        ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ 4. Register                                                                │
-│   • Appends the wiki to vaults.json and starts its inbox watcher           │
+│   • Appends the wiki to vaults.json and registers it; opening it starts    │
+│     the inbox watcher                                                      │
 │   • Response {ok, wiki_id, wiki_path, files_created}; the wizard opens the │
 │     new wiki                                                               │
 └────────────────────────────────────────────────────────────────────────────┘
@@ -817,22 +826,27 @@ rule files in `RULE_FILES`. `build-app.sh` and `start-ai.sh` check only for
 | Component | Purpose |
 |-----------|---------|
 | `_wiki_configs` | wiki_id → WikiConfig |
-| `_watchers` | wiki_id → inbox watcher task |
+| `_watchers` | wiki_id → inbox watcher task (only the open wiki has one) |
+| `_open_wiki`, `_open_session` | The wiki the user has open, and the view (session) that opened it |
 | `_queue` | One `asyncio.Queue` for all wikis |
 | `_active` | Pending and processing jobs (`GET /ingest/queue`) |
 | `_queue_history` | The last 200 finished jobs (`GET /ingest/history`) |
 | `gate` | The `ReadinessGate` the queue waits on |
 
 **Lifecycle.** `start()` loads `vaults.json`, registers every wiki, starts the
-queue processor and starts a watcher on `vaults.json`. Registering a wiki in
-wiki mode creates `raw/inbox/` if it's missing, starts a `watchfiles` watcher on
-it, and runs a catch-up scan.
+queue processor and starts a watcher on `vaults.json`. Registering does no AI
+work. `open_wiki(id, session)` closes any other open wiki, then, for a wiki in
+wiki mode, creates `raw/inbox/` if it's missing, starts a `watchfiles` watcher
+on it, and runs a catch-up scan. `close_wiki(id, session)` does nothing unless
+that session opened the wiki; otherwise it stops the watcher and drops the
+wiki's pending jobs. The queue processor also skips any job whose wiki isn't
+open, so a job dequeued after its wiki closed doesn't run.
 
 **Supported files.** `SUPPORTED_EXTENSIONS`: `.md`, `.txt`, `.pdf`, `.docx`,
 `.doc`, `.pptx`, `.ppt`, `.xlsx`, `.xls`, `.csv`, `.json`, `.html`, `.htm`,
 `.xml`, `.rst`, `.rtf`, `.odt`, `.epub`, `.eml`, `.msg`, `.mht`, `.mhtml`. The
 server also accepts image uploads, but the watcher and the catch-up scan skip
-them. `POST /ingest` (the Ingest button) doesn't apply this filter.
+them, and `POST /ingest` (the Ingest button) refuses them with 400.
 
 **Duplicates.** A file the watcher reports several times while it's being
 written is queued once, as long as the first entry is still pending.

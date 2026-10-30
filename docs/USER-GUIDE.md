@@ -204,7 +204,7 @@ The app runs two services in the background:
 | Service | Port | Purpose |
 |---------|------|---------|
 | Local server | 3001, or the next free port | Shows the app and reads and writes your wiki files |
-| AI agent service | 8000 | Runs Kiro CLI for AI jobs and watches each wiki's inbox |
+| AI agent service | 8000 | Runs Kiro CLI for AI jobs and watches the open wiki's inbox |
 
 Both accept connections only from this computer. The app stops them when you
 quit.
@@ -320,7 +320,8 @@ only takes the wiki off the list. Its files stay on disk.
 
 Each card shows the wiki's page count, source count and last activity date.
 Click a card to open the wiki. Drop files on a card to add them to that wiki's
-inbox.
+inbox. The AI only works on the wiki you have open, so files dropped on a card
+wait in its inbox until you open that wiki.
 
 ### Sidebar
 
@@ -445,7 +446,8 @@ note. You add it to the wiki's inbox, `raw/inbox/`, and the AI does the rest.
 **Ways to add a source:**
 - In the sidebar's **Add Source** section, drop files on **Drop files or click to
   upload**, or click it to pick files.
-- Drop files on the wiki's card on the wiki list.
+- Drop files on the wiki's card on the wiki list. They wait in the inbox until
+  you open the wiki.
 - Paste text: click **Paste text**, optionally enter a filename (`.md` is added
   for you), paste the text and click **Save to raw/**. The text is saved as a
   markdown file in the inbox. Without a filename, the app names it `note-`
@@ -470,8 +472,9 @@ a newer Office file or a PDF and add it again. You can upload images (`.png`,
 50 MB, and you can upload up to 20 files at a time.
 
 **What happens:**
-1. The app sees the new file in the inbox and queues it. Sources are added one at
-   a time, across all your wikis.
+1. The app sees the new file in the inbox and queues it. The AI only works on the
+   wiki you have open: when you open a wiki, the files already waiting in its
+   inbox are queued too. Sources are added one at a time.
 2. Files that aren't plain text (PDFs, Office files, EPUB and RTF files, emails
    and web archives) get a readable text copy beside the original, named like
    `report.pdf.md`. The AI reads the copy and cites the original. Text copies
@@ -503,7 +506,12 @@ goes wrong, it says **Processing failed** with the reason.
 
 **When the AI isn't available:** files wait in the inbox. The app processes them
 once Kiro CLI is ready again. Files you drop into the inbox while the app is
-closed are picked up the next time it starts.
+closed, or while the wiki isn't open, are picked up the next time you open the
+wiki.
+
+**When you leave a wiki** (back to the wiki list, or into another wiki), the AI
+stops working on it. A source it's already adding is finished. Files still
+waiting stay in the inbox and are added the next time you open the wiki.
 
 **Trying again:** hover over a file in the sidebar's **Inbox** list and click
 **Ingest** to queue it again, for example after a failure.
@@ -782,8 +790,9 @@ section shows it too.
 
 **Files sit in the inbox and nothing happens**
 
-Check the **AI Processing** section. If it says **offline**, see above. Sources
-are added one at a time across all wikis, so a file may be waiting its turn.
+Check the **AI Processing** section. If it says **offline**, see above. The AI
+only works on the wiki you have open, so open the wiki whose inbox has the
+files. Sources are added one at a time, so a file may be waiting its turn.
 Images are never processed.
 
 **Ask or AI Edit says "This wiki has no raw/ or wiki/ folder."**

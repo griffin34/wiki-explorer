@@ -20,6 +20,7 @@ from config import settings
 from models.schemas import (
     HealthStatus,
     IngestRequest,
+    OpenWikiRequest,
     WikiConfig,
     WikiSetupProposeRequest,
     WikiSetupProposeResponse,
@@ -167,25 +168,38 @@ async def list_wikis() -> list[dict]:
         {
             "id": wiki_id,
             "name": config.name,
-            "mode": "wiki" if wiki_id in ingestion_agent._watchers else "folder",
+            "open": ingestion_agent.is_open(wiki_id),
             "watcher_active": wiki_id in ingestion_agent._watchers,
         }
         for wiki_id, config in ingestion_agent._wiki_configs.items()
     ]
 
 
-@app.post("/wikis/{wiki_id}/watch")
-async def watch_wiki(wiki_id: str, wiki_config: WikiConfig) -> dict:
+@app.post("/wikis/{wiki_id}/register")
+async def register_wiki(wiki_id: str, wiki_config: WikiConfig) -> dict:
+    """Remember a wiki. It gets no AI work until it's opened."""
     if wiki_config.id != wiki_id:
         raise HTTPException(status_code=422, detail="wiki_id in path must match body id")
     await ingestion_agent.register_wiki(wiki_config)
     return {"ok": True}
 
 
-@app.delete("/wikis/{wiki_id}/watch")
-async def unwatch_wiki(wiki_id: str) -> dict:
-    await ingestion_agent.unregister_wiki(wiki_id)
-    return {"ok": True}
+# Only the wiki the user has open gets AI work (watching its inbox, ADD). The UI
+# opens a wiki when it shows it and closes it when it leaves. `session` names the
+# view that opened it, so a late "close" from an earlier view is ignored.
+
+@app.post("/wikis/{wiki_id}/open")
+async def open_wiki(wiki_id: str, req: OpenWikiRequest) -> dict:
+    if wiki_id not in ingestion_agent._wiki_configs:
+        await ingestion_agent.register_wiki(_wiki_config(wiki_id))
+    await ingestion_agent.open_wiki(wiki_id, req.session)
+    return {"ok": True, "open": ingestion_agent.open_wiki_id}
+
+
+@app.post("/wikis/{wiki_id}/close")
+async def close_wiki(wiki_id: str, req: OpenWikiRequest) -> dict:
+    await ingestion_agent.close_wiki(wiki_id, req.session)
+    return {"ok": True, "open": ingestion_agent.open_wiki_id}
 
 
 @app.delete("/wikis/{wiki_id}")
@@ -200,6 +214,8 @@ async def delete_wiki(wiki_id: str) -> dict:
 
 @app.post("/ingest", dependencies=[Depends(require_ready)])
 async def ingest_file(req: IngestRequest) -> dict:
+    if not ingestion_agent.is_open(req.wiki_id):
+        raise HTTPException(status_code=409, detail="Open this wiki first. The AI only works on the wiki you have open.")
     file_path = Path(req.file_path)
     if not file_path.exists():
         raise HTTPException(status_code=404, detail=f"File not found: {req.file_path}")
@@ -223,8 +239,8 @@ async def get_ingest_history() -> list[dict]:
 # Content roots
 # ---------------------------------------------------------------------------
 
-def _content_root(wiki_id: str) -> Path:
-    """The folder holding the wiki's wiki.md, raw/ and wiki/."""
+def _wiki_config(wiki_id: str) -> WikiConfig:
+    """A registered wiki, or one listed in vaults.json; 404 otherwise."""
     config = ingestion_agent._wiki_configs.get(wiki_id)
     if config is None:
         try:
@@ -234,6 +250,12 @@ def _content_root(wiki_id: str) -> Path:
             config = None
     if config is None:
         raise HTTPException(status_code=404, detail=f"Wiki {wiki_id!r} not found")
+    return config
+
+
+def _content_root(wiki_id: str) -> Path:
+    """The folder holding the wiki's wiki.md, raw/ and wiki/."""
+    config = _wiki_config(wiki_id)
     root = find_content_root(Path(config.path))
     if root is None:
         raise HTTPException(status_code=400, detail="This wiki has no raw/ or wiki/ folder.")

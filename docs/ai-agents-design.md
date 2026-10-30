@@ -160,10 +160,15 @@ them into its context. This is accepted.
 
 ### ADD (`agents/ingestion.py`)
 
-`IngestionAgent` registers the wikis in `vaults.json`, watches that file, and
-watches each wiki's `raw/inbox/`. A supported file (`SUPPORTED_EXTENSIONS`) is
+`IngestionAgent` registers the wikis in `vaults.json` and watches that file.
+Only the wiki the user has open gets AI work, so a wiki listed on the main page
+isn't touched until it's opened. The UI posts `open` when it shows a wiki and
+`close` when it leaves (`src/hooks/useOpenWiki.ts`), with a per-view session id
+so a late close can't undo a newer open. Opening a wiki closes any other, then
+watches its `raw/inbox/`. A supported file (`SUPPORTED_EXTENSIONS`) is
 queued when it is added or modified, and files already in the inbox are queued
-when the wiki is registered. Hidden files, text copies and files already
+when the wiki is opened. Closing a wiki stops its watcher and drops its pending
+jobs, which stay in the inbox for next time; a job already running finishes. Hidden files, text copies and files already
 pending are skipped. One queue serves all wikis, so one file is processed at a
 time. While the agent isn't ready, queued files stay `pending`. Each job:
 
@@ -228,7 +233,7 @@ The same steps as the `/create-wiki` IDE skill, with prompts read from
 3. **Rule files and registration.** The app writes the `llm-rules.md` text to
    `CLAUDE.md` and `.github/copilot-instructions.md`, and with front matter to
    `.cursor/rules/wiki-assistant.mdc` and `.kiro/steering/wiki.md`. It then
-   adds the wiki to `vaults.json` and starts its inbox watcher.
+   adds the wiki to `vaults.json` and registers it; the wizard then opens it.
 
 ### Bulk edit (`agents/bulk_edit.py`)
 

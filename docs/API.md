@@ -127,7 +127,7 @@ Register an existing folder, or create a new folder and copy the wiki template i
 
 `slug` is the name in lowercase, with each run of characters other than `a-z` and `0-9` replaced by `-` and any leading or trailing `-` removed. Creating the folder does not build the wiki: that is done by the `/create-wiki` IDE skill or by [`POST /api/ai/wiki/setup`](#post-apiaiwikisetup), which also registers the wiki.
 
-After saving, the server tells the agent service to watch the wiki (`POST /wikis/{id}/watch`). It doesn't wait for or report the result.
+After saving, the server registers the wiki with the agent service (`POST /wikis/{id}/register`). It doesn't wait for or report the result. The agent does no AI work on the wiki until it's [opened](#post-apiaiwikisidopen-and-close).
 
 **Response:**
 ```json
@@ -599,7 +599,7 @@ curl http://localhost:3001/api/wikis/a1b2c3d4/raw
 
 #### POST /api/wikis/:id/raw/upload
 
-Upload files to `raw/inbox/`. The agent service watches the inbox and queues each new file for ADD.
+Upload files to `raw/inbox/`. If the wiki is open, the agent service sees each new file and queues it for ADD. Otherwise the files wait in the inbox until the wiki is opened.
 
 **Parameters:**
 | Name | In | Description |
@@ -878,7 +878,7 @@ curl http://localhost:3001/api/ai/status
 
 #### POST /api/ai/ingest
 
-Queue a file that is already in the wiki's `raw/inbox/` for ADD. The agent service also queues new inbox files on its own, because it watches every wiki's inbox.
+Queue a file that is already in the wiki's `raw/inbox/` for ADD. The wiki must be open (`409` otherwise). The agent service also queues new inbox files on its own, because it watches the open wiki's inbox.
 
 **Request Body:**
 ```json
@@ -948,6 +948,33 @@ Files waiting for ADD or being processed, across all wikis. Finished files leave
 ```bash
 curl http://localhost:3001/api/ai/queue
 ```
+
+---
+
+#### POST /api/ai/wikis/:id/open and close
+
+Start or stop AI work on a wiki. Only the wiki the user has open gets AI work: its inbox is watched and new sources are added. The UI opens a wiki when it shows it (`src/hooks/useOpenWiki.ts`) and closes it when the user goes back to the wiki list, opens another wiki, or closes the window. Opening a wiki closes any other. A job already running finishes; the closed wiki's queued files stay in its inbox until it's opened again.
+
+**Request Body:**
+```json
+{ "session": "6f1c2b9e-3d4a-4e0f-9a51-2c7d8b0e1f3a" }
+```
+
+`session` identifies the view that opened the wiki (the UI makes a new one each time). A close whose `session` doesn't match the one that opened the wiki is ignored, so a close that arrives late doesn't undo a newer open.
+
+**Response:**
+```json
+{ "ok": true, "open": "a1b2c3d4" }
+```
+
+`open` is the id of the open wiki after the call, or `null`.
+
+**Error Responses:**
+- `404` `Wiki not found`
+- `400` `session is required`
+- `503` the agent service isn't running
+
+Neither route is gated on readiness: files queued while the agent CLI isn't ready wait as `pending`.
 
 ---
 
@@ -1053,7 +1080,7 @@ Create a wiki, step 2, after the user approves the folders. This gives the same 
 1. The app creates `{wiki_path}/{slug}/`, `raw/inbox/`, each approved `raw/` folder and `wiki/`.
 2. The agent runs the template's `second-prompt.md` and writes `wiki.md`, `wiki/index.md` and `wiki/log.md`.
 3. The app copies the template's `llm-rules.md` into `CLAUDE.md`, `.github/copilot-instructions.md`, `.cursor/rules/wiki-assistant.mdc` and `.kiro/steering/wiki.md` (the last two with a short frontmatter header).
-4. The app adds the wiki to `vaults.json` and starts watching its inbox.
+4. The app adds the wiki to `vaults.json` and registers it. Its inbox is watched once the UI opens the new wiki.
 
 If steps 1 to 3 fail and this request created the wiki folder, the app deletes it.
 
@@ -1333,7 +1360,7 @@ Base URL: `http://127.0.0.1:8000` (set with `AGENT_PORT`)
 
 The agent service runs the agent CLI headlessly inside the wiki folder with the user's own account. Kiro CLI is the only backend (`AGENT_BACKEND=kiro`). Only two programs call this service: the Express server (the `/api/ai/*` routes and wiki registration) and Electron, which reads `/health` at startup. The browser never calls it directly. It listens on `127.0.0.1` only and sends no CORS headers (see [Access Rules](#access-rules)).
 
-At startup it registers every wiki in `vaults.json`, watches each wiki's `raw/inbox/` and queues files already there. It re-reads `vaults.json` when the file changes. It sends ADD progress to `EXPRESS_URL` (default `http://127.0.0.1:3001`) at `/api/ai/notify`.
+At startup it registers every wiki in `vaults.json`, but does no AI work on any of them. Only the wiki the user has open gets AI work: when the UI opens a wiki, the service watches its `raw/inbox/` and queues the files already there. Opening another wiki, or leaving it, closes it: its watcher stops and its queued jobs are dropped (the files stay in the inbox), while a job already running finishes. It re-reads `vaults.json` when the file changes. It sends ADD progress to `EXPRESS_URL` (default `http://127.0.0.1:3001`) at `/api/ai/notify`.
 
 ### Readiness gating
 
@@ -1345,7 +1372,7 @@ Routes marked "gated" below check that the agent CLI is installed and signed in.
 
 A ready result is cached for 30 seconds. `/health` always checks again.
 
-Files the inbox watcher queues while the CLI isn't ready stay `pending` and run once it is ready. `/edit/apply` needs no AI and isn't gated.
+Files queued for the open wiki while the CLI isn't ready stay `pending` and run once it is ready. `/edit/apply` needs no AI and isn't gated.
 
 ### Endpoint Summary
 
@@ -1353,8 +1380,9 @@ Files the inbox watcher queues while the CLI isn't ready stay `pending` and run 
 |--------|----------|-------|----------------|-------------|
 | GET | `/health` | no | `GET /api/ai/status`, Electron | Readiness and counts |
 | GET | `/wikis` | no | not used by the app | Registered wikis |
-| POST | `/wikis/{wiki_id}/watch` | no | `POST /api/wikis` | Register a wiki and watch its inbox |
-| DELETE | `/wikis/{wiki_id}/watch` | no | not used by the app | Unregister a wiki |
+| POST | `/wikis/{wiki_id}/register` | no | `POST /api/wikis` | Register a wiki (no AI work until it's opened) |
+| POST | `/wikis/{wiki_id}/open` | no | `POST /api/ai/wikis/:id/open` | Start AI work on this wiki; closes any other |
+| POST | `/wikis/{wiki_id}/close` | no | `POST /api/ai/wikis/:id/close` | Stop AI work on this wiki |
 | DELETE | `/wikis/{wiki_id}` | no | `DELETE /api/wikis/:id` | Unregister a wiki |
 | POST | `/ingest` | yes | `POST /api/ai/ingest` | Queue a file for ADD |
 | GET | `/ingest/queue` | no | `GET /api/ai/queue` | Pending and processing files |
@@ -1369,10 +1397,11 @@ Files the inbox watcher queues while the CLI isn't ready stay `pending` and run 
 Request and response bodies of the forwarded routes are the same as the server routes above. The differences:
 
 - **`GET /health`** always returns `200` with the fields described under [`GET /api/ai/status`](#get-apiaistatus).
-- **`GET /wikis`** returns `[{id, name, mode, watcher_active}]`. `mode` is `"wiki"` when the inbox is being watched, otherwise `"folder"`.
-- **`POST /wikis/{wiki_id}/watch`** takes `{id, name, path, color, createdAt}` (`color` and `createdAt` optional) and returns `{"ok": true}`. If the folder has `raw/` or `wiki/`, the service creates `raw/inbox/` if needed, starts watching it and queues the files already in it. Returns `422` if `id` doesn't match the path.
-- **`DELETE /wikis/{wiki_id}`** and **`DELETE /wikis/{wiki_id}/watch`** both stop the watcher and forget the wiki. Both return `{"ok": true}`.
-- **`POST /ingest`** takes `{wiki_id, file_path}` with a full path and returns `{"ok": true, "queued": "<file_path>"}`, or `404` `File not found: <path>`. It only checks that the file exists. The server's route is what limits requests to the wiki's `raw/inbox/`.
+- **`GET /wikis`** returns `[{id, name, open, watcher_active}]`. `open` is `true` for the wiki the user has open; `watcher_active` when its inbox is being watched (a plain folder has none).
+- **`POST /wikis/{wiki_id}/register`** takes `{id, name, path, color, createdAt}` (`color` and `createdAt` optional) and returns `{"ok": true}`. It only remembers the wiki. Returns `422` if `id` doesn't match the path.
+- **`POST /wikis/{wiki_id}/open`** and **`/close`** take `{session}` and return `{"ok": true, "open": <open wiki id or null>}`. Opening a wiki with the wiki layout creates `raw/inbox/` if needed, watches it and queues the files already in it; any other open wiki is closed first. Opening an unregistered wiki registers it from `vaults.json` (`404` if it isn't there). A close is ignored unless its `session` matches the one that opened the wiki, so a late close from an earlier view doesn't close a wiki that was opened again.
+- **`DELETE /wikis/{wiki_id}`** closes the wiki if it's open and forgets it. Returns `{"ok": true}`.
+- **`POST /ingest`** takes `{wiki_id, file_path}` with a full path and returns `{"ok": true, "queued": "<file_path>"}`. It returns `409` if the wiki isn't open, `404` `File not found: <path>`, or `400` for a file type ADD can't process. It only checks that the file exists. The server's route is what limits requests to the wiki's `raw/inbox/`.
 - **`GET /ingest/history`** returns up to 200 finished jobs, oldest first:
 
 ```json

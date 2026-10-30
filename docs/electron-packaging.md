@@ -365,8 +365,8 @@ The window doesn't open until the agent service runs and the agent CLI is instal
 
 `WIKI_SKIP_AI_GATE=1` skips the agent service and the gate, for UI work on a machine without the CLI.
 
-#### 3. Inbox Catch-up on Startup
-When the app launches, the ingestion agent scans all wiki inboxes for files that were dropped while the app was offline. Files are processed one at a time, once the agent CLI is ready, so no documents are missed.
+#### 3. Inbox Catch-up When a Wiki Opens
+The AI only works on the wiki the user has open. When a wiki is opened, the ingestion agent watches its inbox and scans it for files that were dropped while the app was closed or the wiki wasn't open. Files are processed one at a time, once the agent CLI is ready, so no documents are missed. Leaving the wiki stops its watcher; a job already running finishes.
 
 #### 4. Bundled Python Agent
 The Python agent service is bundled using PyInstaller:

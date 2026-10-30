@@ -12,6 +12,8 @@ vi.mock('../hooks/useWiki', () => ({
 }))
 import { usePageList, useWikis, useWikiSocket } from '../hooks/useWiki'
 
+vi.mock('../hooks/useOpenWiki', () => ({ useOpenWiki: vi.fn() }))
+
 // Sidebar and Outlet are complex — mock them to keep Layout tests focused
 vi.mock('./Sidebar', () => ({
   default: ({ wikiId, mode }: { wikiId: string; mode: string }) => (

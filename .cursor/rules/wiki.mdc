@@ -44,6 +44,10 @@ only through the server.
   `wiki/`; CREATE can also write `wiki.md`. No shell, web or MCP tools, and
   never writes to `raw/`, `.kiro/` or `.git/`. For Kiro this is
   `<wiki>/.kiro/agents/wiki-explorer-{read,write,create}.json`.
+- Only the wiki the user has open gets AI work. `useOpenWiki()` (called by
+  `Layout.tsx`) posts `/api/ai/wikis/:id/open` and `/close`; the agent service
+  watches only that wiki's inbox and queues the files already in it. Wikis on
+  the main page, including files dropped on their cards, wait until opened.
 - ADD is two-step: the READ agent replies `MOVE raw/inbox/<file> -> raw/<folder>/<name>`,
   the app validates it and moves the file without overwriting, then the WRITE
   agent is asked to ADD it. PDFs, Office files and emails get a readable text

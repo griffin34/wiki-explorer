@@ -22,7 +22,7 @@ process.env.NODE_ENV = 'test'
 // A fake Python agent service. It records each request and answers with
 // whatever the current test put in `agentReply`.
 interface AgentCall { method: string; url: string; body: unknown }
-// Registration calls (POST /wikis/:id/watch) are fire-and-forget, so they can
+// Registration calls (POST /wikis/:id/register) are fire-and-forget, so they can
 // land during any test; the assertions below skip them.
 const allAgentCalls: AgentCall[] = []
 const agentCalls = () => allAgentCalls.filter((c) => !c.url.startsWith('/wikis/'))
@@ -880,6 +880,25 @@ describe('AI routes', () => {
       const res = await request(app).post(route).send({})
       expect(res.status).toBe(404)
     }
+  })
+
+  it('opens and closes a wiki for AI work, passing the view\'s session', async () => {
+    resetAgentCalls()
+    agentReply = { status: 200, body: { ok: true, open: wikiId } }
+    const opened = await request(app).post(`/api/ai/wikis/${wikiId}/open`).send({ session: 's1' })
+    expect(opened.status).toBe(200)
+    await request(app).post(`/api/ai/wikis/${wikiId}/close`).send({ session: 's1' })
+    expect(agentCalls().length).toBe(0) // both go to /wikis/..., filtered out above
+    const calls = allAgentCalls.filter((c) => c.url.endsWith('/open') || c.url.endsWith('/close'))
+    expect(calls).toEqual([
+      { method: 'POST', url: `/wikis/${wikiId}/open`, body: { session: 's1' } },
+      { method: 'POST', url: `/wikis/${wikiId}/close`, body: { session: 's1' } },
+    ])
+  })
+
+  it('refuses to open an unknown wiki or one without a session', async () => {
+    expect((await request(app).post('/api/ai/wikis/nope/open').send({ session: 's1' })).status).toBe(404)
+    expect((await request(app).post(`/api/ai/wikis/${wikiId}/open`).send({})).status).toBe(400)
   })
 
   // Last: stops the fake agent.

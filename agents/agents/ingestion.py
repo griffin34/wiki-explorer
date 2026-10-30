@@ -199,7 +199,11 @@ class IngestionAgent:
         self._markitdown = markitdown
         self._changelog = changelog
         self._load_rules = load_rules
-        self._watchers: dict = {}  # wiki_id -> watcher task
+        self._watchers: dict = {}  # wiki_id -> watcher task (only the open wiki has one)
+        # The wiki the user has open in the app, and the view that opened it.
+        # Only this wiki gets AI work: its inbox is watched and its files queued.
+        self._open_wiki: Optional[str] = None
+        self._open_session: Optional[str] = None
         self._queue: asyncio.Queue = asyncio.Queue()
         self._processor_task: Optional[asyncio.Task] = None
         self._vault_watcher_task: Optional[asyncio.Task] = None
@@ -211,7 +215,8 @@ class IngestionAgent:
     # -- lifecycle -------------------------------------------------------------
 
     async def start(self) -> None:
-        """Load all wikis from vaults.json, start watchers, start the queue processor."""
+        """Load all wikis from vaults.json and start the queue processor. No inbox
+        is watched until the user opens a wiki (open_wiki)."""
         await self._load_and_register_all_wikis()
         self._processor_task = asyncio.create_task(self._process_queue(), name="ingestion-queue-processor")
         self._vault_watcher_task = asyncio.create_task(self._watch_vaults_file(), name="vaults-file-watcher")
@@ -229,28 +234,64 @@ class IngestionAgent:
     # -- wiki registration --------------------------------------------------
 
     async def register_wiki(self, wiki: WikiConfig) -> None:
-        """Watch the wiki's raw/inbox/ if it has the wiki layout."""
+        """Remember a wiki. It gets no AI work until the user opens it."""
         self._wiki_configs[wiki.id] = wiki
+
+    async def unregister_wiki(self, wiki_id: str) -> None:
+        if wiki_id == self._open_wiki:
+            await self._close_open_wiki()
+        self._wiki_configs.pop(wiki_id, None)
+        logger.info("Unregistered wiki %s", wiki_id)
+
+    @property
+    def open_wiki_id(self) -> Optional[str]:
+        return self._open_wiki
+
+    def is_open(self, wiki_id: str) -> bool:
+        return wiki_id == self._open_wiki
+
+    async def open_wiki(self, wiki_id: str, session: str) -> None:
+        """The user opened this wiki: watch its inbox and queue the files already
+        there. Any other open wiki is closed first, so one wiki at a time gets AI
+        work. Raises KeyError for a wiki that isn't registered."""
+        wiki = self._wiki_configs[wiki_id]
+        if wiki_id == self._open_wiki:
+            self._open_session = session  # the same wiki, opened by a newer view
+            return
+        if self._open_wiki is not None:
+            await self._close_open_wiki()
+        self._open_wiki, self._open_session = wiki_id, session
         content_root = await asyncio.to_thread(find_content_root, Path(wiki.path))
         if content_root is None:
-            logger.debug("Wiki %s (%s) is in folder mode", wiki.id, wiki.name)
+            logger.info("Opened wiki %s (%s), a plain folder with no inbox", wiki_id, wiki.name)
             return
         inbox = content_root / "raw" / "inbox"
         await asyncio.to_thread(inbox.mkdir, parents=True, exist_ok=True)
-        if wiki.id not in self._watchers:
-            self._watchers[wiki.id] = asyncio.create_task(
-                self._watch_inbox(wiki.id, inbox), name=f"inbox-watcher-{wiki.id}"
-            )
-            logger.info("Started inbox watcher for wiki %s at %s", wiki.id, inbox)
-            asyncio.create_task(self._inbox_catchup(wiki.id, inbox), name=f"inbox-catchup-{wiki.id}")
+        self._watchers[wiki_id] = asyncio.create_task(
+            self._watch_inbox(wiki_id, inbox), name=f"inbox-watcher-{wiki_id}"
+        )
+        asyncio.create_task(self._inbox_catchup(wiki_id, inbox), name=f"inbox-catchup-{wiki_id}")
+        logger.info("Opened wiki %s (%s): watching %s", wiki_id, wiki.name, inbox)
 
-    async def unregister_wiki(self, wiki_id: str) -> None:
+    async def close_wiki(self, wiki_id: str, session: str) -> None:
+        """The view that opened this wiki left it. Ignored if another wiki, or a
+        newer view of this one, is open now (requests can arrive out of order)."""
+        if wiki_id == self._open_wiki and session == self._open_session:
+            await self._close_open_wiki()
+
+    async def _close_open_wiki(self) -> None:
+        """Stop watching the open wiki's inbox and drop its queued jobs. A job
+        already running finishes; dropped files stay in the inbox for next time."""
+        wiki_id = self._open_wiki
+        self._open_wiki = self._open_session = None
         task = self._watchers.pop(wiki_id, None)
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        self._wiki_configs.pop(wiki_id, None)
-        logger.info("Unregistered wiki %s", wiki_id)
+        for key, entry in list(self._active.items()):
+            if entry.get("wiki_id") == wiki_id and entry.get("status") == "pending":
+                del self._active[key]
+        logger.info("Closed wiki %s", wiki_id)
 
     # -- queuing ------------------------------------------------------------------
 
@@ -294,6 +335,8 @@ class IngestionAgent:
                 return sorted(f for f in inbox_path.iterdir() if f.is_file() and is_supported_document(f))
 
             for file_path in await asyncio.to_thread(scan):
+                if wiki_id != self._open_wiki:
+                    return  # the user left the wiki meanwhile
                 await self.enqueue_file(wiki_id, file_path)
         except Exception as exc:
             logger.error("Inbox catch-up failed for wiki %s: %s", wiki_id, exc)
@@ -319,10 +362,15 @@ class IngestionAgent:
                 key = f"{wiki_id}:{file_path}"
                 # Stay "pending" (not "processing", never "error") until the
                 # agent CLI is installed and signed in.
-                if self.gate is not None:
+                if self.gate is not None and self._wanted(wiki_id, key):
                     await self.gate.wait_until_ready()
-                if key in self._active:
-                    self._active[key]["status"] = "processing"
+                if not self._wanted(wiki_id, key):
+                    # The user left this wiki (its jobs were dropped) or the file
+                    # was queued twice. It stays in the inbox for next time.
+                    self._active.pop(key, None)
+                    self._queue.task_done()
+                    continue
+                self._active[key]["status"] = "processing"
                 try:
                     await self._process_file(wiki_id, file_path)
                 except Exception as exc:
@@ -445,6 +493,10 @@ class IngestionAgent:
     def get_history(self) -> list:
         """Recently finished items."""
         return list(self._queue_history)
+
+    def _wanted(self, wiki_id: str, key: str) -> bool:
+        """A queued job should run: its wiki is open and the job wasn't dropped."""
+        return wiki_id == self._open_wiki and (self._active.get(key) or {}).get("status") == "pending"
 
     # -- vaults.json ------------------------------------------------------------
 

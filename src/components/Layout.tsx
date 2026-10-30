@@ -5,6 +5,7 @@ import SirenIcon from './SirenIcon'
 import Sidebar from './Sidebar'
 import AIEditPanel from './AIEditPanel'
 import { usePageList, useWikis, useWikiSocket } from '../hooks/useWiki'
+import { useOpenWiki } from '../hooks/useOpenWiki'
 import { useTheme } from '../ThemeContext'
 import type { WsEvent } from '../types'
 
@@ -17,6 +18,9 @@ export default function Layout() {
   const [refreshToken, setRefreshToken] = useState(0)
   const [aiEditPanelOpen, setAiEditPanelOpen] = useState(false)
   const { theme, toggleTheme } = useTheme()
+
+  // Only the wiki on screen gets AI work (its inbox is watched and processed)
+  useOpenWiki(wikiId)
 
   const { pages, reload: reloadPages } = usePageList(wikiId)
   const { wikis } = useWikis()

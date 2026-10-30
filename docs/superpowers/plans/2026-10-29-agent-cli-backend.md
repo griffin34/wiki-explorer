@@ -432,6 +432,30 @@ The original phase 4 plan:
   (`qwen3:8b`, `qwen3:14b`, `gpt-oss:20b`, `nomic-embed-text`, about 29 GB) and
   uninstall Ollama.
 
+### After phase 4: only the open wiki gets AI work (user, 2026-10-30)
+
+The user's decision: the main page can list many wikis, and the AI must not
+work on one until it's opened. Choices: (a) only the open wiki is active, so
+leaving it stops new work there and a running job finishes; files dropped on a
+card from the main page wait in its inbox until the wiki is opened.
+
+- Agent service: registering a wiki starts nothing. `POST /wikis/{id}/open
+  {session}` closes any other open wiki, then watches the inbox and queues the
+  files already there; `/close` stops the watcher and drops pending jobs (the
+  files stay in the inbox). A close only counts if its session opened the
+  wiki, so a late close from an earlier view can't undo a newer open. The queue
+  skips jobs whose wiki isn't open. `POST /ingest` returns 409 for a wiki that
+  isn't open. `/wikis/{id}/watch` became `/wikis/{id}/register`, and
+  `DELETE /wikis/{id}/watch` (unused) is gone.
+- Server: `POST /api/ai/wikis/:id/open` and `/close`.
+- UI: `useOpenWiki()` in `Layout.tsx` opens the wiki on screen and closes it on
+  leave, on switching wikis and on `pagehide` (keepalive). The card on the main
+  page says dropped files are processed when the wiki is opened.
+- This also settles the concern about the user's own registered wiki: nothing
+  happens to it until they open it in the app.
+- Verified: unit tests (agent, server, hook) and a live run of the agent service
+  with two throwaway wikis and the CLI made unavailable, so nothing was spent.
+
 ## Constraints to keep in mind
 
 - Don't read or modify created wikis (for example

@@ -637,8 +637,9 @@ app.post('/api/wikis', (req, res) => {
   saveWikis(wikis)
 
   res.json({ ...wiki, stats: wikiStats(wiki) })
-  // Notify agent service (fire-and-forget — agent may not be running)
-  callAgent(`/wikis/${wiki.id}/watch`, {
+  // Register it with the agent service (fire-and-forget; it may not be running).
+  // The agent does no AI work on it until the wiki is opened.
+  callAgent(`/wikis/${wiki.id}/register`, {
     method: 'POST',
     body: { id: wiki.id, name: wiki.name, path: absPath, color: wiki.color ?? '#89b4fa', createdAt: wiki.createdAt },
   }).catch(() => { /* agent not running */ })
@@ -1300,6 +1301,21 @@ app.post('/api/ai/ingest', async (req, res) => {
 app.get('/api/ai/queue', async (_req, res) => {
   await forwardToAgent(res, '/ingest/queue')
 })
+
+// Only the wiki the user has open gets AI work. The UI opens a wiki when it
+// shows it and closes it when it leaves; `session` names that view, so a late
+// close from an earlier view doesn't close a wiki that was opened again.
+for (const action of ['open', 'close'] as const) {
+  app.post(`/api/ai/wikis/:id/${action}`, async (req, res) => {
+    const v = getWiki(req.params.id)
+    if (!v) return res.status(404).json({ error: 'Wiki not found' })
+    const { session } = req.body as { session?: unknown }
+    if (typeof session !== 'string' || !session || session.length > 100) {
+      return res.status(400).json({ error: 'session is required' })
+    }
+    await forwardToAgent(res, `/wikis/${encodeURIComponent(v.id)}/${action}`, { method: 'POST', body: { session } })
+  })
+}
 
 // ASK: the agent answers from the wiki, citing pages.
 app.post('/api/ai/ask', async (req, res) => {
