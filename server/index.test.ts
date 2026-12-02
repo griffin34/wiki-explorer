@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import request from 'supertest'
 import fs from 'fs'
+import http from 'http'
 import path from 'path'
 import os from 'os'
 
@@ -17,6 +18,28 @@ dataDir = path.join(tmpDir, 'data')
 fs.mkdirSync(dataDir, { recursive: true })
 process.env.WIKI_DATA_DIR = dataDir
 process.env.NODE_ENV = 'test'
+
+// A fake Python agent service. It records each request and answers with
+// whatever the current test put in `agentReply`.
+interface AgentCall { method: string; url: string; body: unknown }
+// Registration calls (POST /wikis/:id/register) are fire-and-forget, so they can
+// land during any test; the assertions below skip them.
+const allAgentCalls: AgentCall[] = []
+const agentCalls = () => allAgentCalls.filter((c) => !c.url.startsWith('/wikis/'))
+const resetAgentCalls = () => { allAgentCalls.length = 0 }
+let agentReply: { status: number; body: unknown } = { status: 200, body: {} }
+const fakeAgent = http.createServer((req, res) => {
+  const chunks: Buffer[] = []
+  req.on('data', (c: Buffer) => chunks.push(c))
+  req.on('end', () => {
+    const text = Buffer.concat(chunks).toString('utf-8')
+    allAgentCalls.push({ method: req.method ?? '', url: req.url ?? '', body: text ? JSON.parse(text) : undefined })
+    res.writeHead(agentReply.status, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(agentReply.body))
+  })
+})
+await new Promise<void>((resolve) => fakeAgent.listen(0, '127.0.0.1', resolve))
+process.env.AGENT_SERVICE_URL = `http://127.0.0.1:${(fakeAgent.address() as { port: number }).port}`
 
 // eslint-disable-next-line @typescript-eslint/consistent-type-imports
 const { app } = await import('./index.js')
@@ -75,6 +98,7 @@ async function cleanup(id: string) {
 
 // ── Cleanup temp dir after all tests ─────────────────────────────────────────
 afterAll(() => {
+  fakeAgent.close()
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })
 
@@ -629,121 +653,333 @@ describe('findContentRoot — nested wiki structure', () => {
   })
 })
 
-describe('AI settings proxy routes', () => {
-  let fetchMock: ReturnType<typeof vi.fn>
+// ── Local-only access ─────────────────────────────────────────────────────────
 
-  beforeEach(() => {
-    fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
+describe('local-only access', () => {
+  it('rejects a request from another web site', async () => {
+    const res = await request(app).get('/api/wikis').set('Origin', 'https://evil.example')
+    expect(res.status).toBe(403)
   })
 
-  afterEach(() => {
-    vi.unstubAllGlobals()
+  it('rejects a request naming a non-loopback host (DNS rebinding)', async () => {
+    const res = await request(app).get('/api/wikis').set('Host', 'evil.example:3001')
+    expect(res.status).toBe(403)
   })
 
-  it('GET /api/ai/settings proxies to the agent', async () => {
-    fetchMock.mockResolvedValue({
-      status: 200,
-      json: async () => ({
-        active_provider: 'ollama',
-        auto_fallback_to_ollama: true,
-        providers: {},
-        keys_configured: { anthropic: false, openai: false, xai: false },
-      }),
-    })
-
-    const res = await request(app).get('/api/ai/settings')
-
+  it('allows the app\'s own pages, including the Vite dev server', async () => {
+    const res = await request(app).get('/api/wikis').set('Origin', 'http://localhost:5173')
     expect(res.status).toBe(200)
-    expect(res.body.active_provider).toBe('ollama')
-    const [url, options] = fetchMock.mock.calls[0]
-    expect(url).toBe('http://localhost:8000/settings')
-    expect(options.method).toBeUndefined()
+    expect(res.headers['access-control-allow-origin']).toBe('http://localhost:5173')
   })
 
-  it('PUT /api/ai/settings proxies the body to the agent as a POST', async () => {
-    fetchMock.mockResolvedValue({
-      status: 200,
-      json: async () => ({
-        active_provider: 'anthropic',
-        auto_fallback_to_ollama: true,
-        providers: {},
-        keys_configured: { anthropic: true, openai: false, xai: false },
-      }),
-    })
+  it('allows requests without an Origin (the agent service, Electron)', async () => {
+    const res = await request(app).post('/api/ai/notify').send({ event: 'x', data: {} })
+    expect(res.status).toBe(200)
+  })
+})
 
+// ── Sources: filed folders and text copies ────────────────────────────────────
+
+describe('GET /api/wikis/:id/raw — filed sources', () => {
+  let wikiId: string
+  const base = path.join(tmpDir, 'raw-filed-test')
+
+  beforeAll(async () => {
+    makeWikiFolder(base)
+    fs.mkdirSync(path.join(base, 'raw', 'emails'), { recursive: true })
+    fs.writeFileSync(path.join(base, 'raw', 'emails', '2026-10-20-offsite.eml'), 'From: a')
+    fs.writeFileSync(path.join(base, 'raw', 'emails', '2026-10-20-offsite.eml.md'), 'text copy')
+    fs.writeFileSync(path.join(base, 'raw', 'emails', 'notes.md'), '# a real markdown source')
+    fs.writeFileSync(path.join(base, 'raw', 'inbox', 'new.txt'), 'new')
+    wikiId = await addWiki('Raw Filed', base)
+  })
+  afterAll(async () => { await cleanup(wikiId) })
+
+  it('lists sources in raw/ subfolders and hides text copies', async () => {
+    const res = await request(app).get(`/api/wikis/${wikiId}/raw`)
+    const paths = (res.body as { files: Array<{ path: string }> }).files.map((f) => f.path).sort()
+    expect(paths).toEqual(['emails/2026-10-20-offsite.eml', 'emails/notes.md', 'inbox/new.txt'])
+  })
+
+  it('counts filed sources but not text copies', async () => {
+    const res = await request(app).get('/api/wikis')
+    const wiki = (res.body as Array<{ id: string; stats: { sourceCount: number } }>).find((w) => w.id === wikiId)
+    expect(wiki?.stats.sourceCount).toBe(3)
+  })
+})
+
+// ── Page edits, history and revert ────────────────────────────────────────────
+
+describe('page edit history', () => {
+  let wikiId: string
+  const base = path.join(tmpDir, 'history-test')
+  const pagePath = path.join(base, 'wiki', 'people', 'dana.md')
+  const original = [
+    '---',
+    'title: Dana Reyes',
+    'type: entity',
+    'sources:',
+    '  - raw/emails/2026-10-20-offsite.eml',
+    'created: 2026-10-20',
+    'updated: 2026-10-20',
+    '---',
+    '# Dana Reyes',
+    '',
+    'Director of Platform.',
+    '',
+  ].join('\n')
+
+  type Rev = { id: string; type: string; hunks: Array<{ before: string; after: string }>; restorable: boolean }
+  const history = async () =>
+    (await request(app).get(`/api/wikis/${wikiId}/pages/people%2Fdana/history`)).body as { revisions: Rev[] }
+
+  beforeAll(async () => {
+    makeWikiFolder(base)
+    fs.mkdirSync(path.dirname(pagePath), { recursive: true })
+    fs.writeFileSync(pagePath, original)
+    wikiId = await addWiki('History Test', base)
+  })
+  afterAll(async () => { await cleanup(wikiId) })
+
+  it('keeps the frontmatter as written and sets updated: on a manual edit', async () => {
     const res = await request(app)
-      .put('/api/ai/settings')
-      .send({ active_provider: 'anthropic', auto_fallback_to_ollama: true, providers: {}, api_key: 'sk-test' })
-
+      .put(`/api/wikis/${wikiId}/pages/people%2Fdana`)
+      .send({ content: '# Dana Reyes\n\nVP of Platform.\n', reason: 'promotion' })
     expect(res.status).toBe(200)
-    const [url, options] = fetchMock.mock.calls[0]
-    expect(url).toBe('http://localhost:8000/settings')
-    expect(options.method).toBe('POST')
-    expect(JSON.parse(options.body)).toEqual({
-      active_provider: 'anthropic',
-      auto_fallback_to_ollama: true,
-      providers: {},
-      api_key: 'sk-test',
-    })
+    const today = new Date().toISOString().split('T')[0]
+    const text = fs.readFileSync(pagePath, 'utf-8')
+    expect(text).toContain('created: 2026-10-20\n') // not turned into a timestamp
+    expect(text).toContain(`updated: ${today}\n`)
+    expect(text).toContain('  - raw/emails/2026-10-20-offsite.eml\n')
+    expect(text).not.toContain('revision:')
+    expect(text.endsWith('VP of Platform.\n')).toBe(true)
   })
 
-  it('GET /api/ai/settings returns 503 when the agent is unreachable', async () => {
-    fetchMock.mockRejectedValue(new Error('connection refused'))
-
-    const res = await request(app).get('/api/ai/settings')
-
-    expect(res.status).toBe(503)
-    expect(res.body).toEqual({ error: 'Agent service not running' })
+  it('returns revisions with line hunks, newest first', async () => {
+    const { revisions } = await history()
+    expect(revisions).toHaveLength(1)
+    expect(revisions[0].type).toBe('manual')
+    expect(revisions[0].restorable).toBe(true)
+    const changed = revisions[0].hunks.map((h) => [h.before, h.after])
+    expect(changed).toContainEqual(['Director of Platform.', 'VP of Platform.'])
   })
 
-  it('GET /api/ai/providers/:providerId/models proxies to the agent', async () => {
-    fetchMock.mockResolvedValue({
-      status: 200,
-      json: async () => ['claude-opus-5', 'claude-sonnet-5'],
-    })
-
-    const res = await request(app).get('/api/ai/providers/anthropic/models')
-
-    expect(res.status).toBe(200)
-    expect(res.body).toEqual(['claude-opus-5', 'claude-sonnet-5'])
-    expect(fetchMock.mock.calls[0][0]).toBe('http://localhost:8000/providers/anthropic/models')
+  it('shows changes the agent recorded (agent_add) alongside manual edits', async () => {
+    const changelogFile = path.join(base, 'wiki', '.changelog', '2026-10-21.json')
+    fs.writeFileSync(changelogFile, JSON.stringify([{
+      id: 'agent_add_1234',
+      timestamp: '2026-10-21T10:00:00.000000+00:00',
+      type: 'agent_add',
+      instruction: 'ADD raw/emails/2026-10-20-offsite.eml',
+      changes: [{
+        page: 'people/dana.md', action: 'create', revision: 1,
+        hunks: [{ line_start: 1, line_end: 1, before: '', after: '# Dana' }],
+        before_content: null, after_content: original,
+      }],
+      affected_pages: ['people/dana.md'],
+      user: 'kiro',
+    }]))
+    const { revisions } = await history()
+    expect(revisions.map((r) => r.type)).toEqual(['manual', 'agent_add'])
   })
 
-  it('GET /api/ai/providers/:providerId/models returns 503 when the agent is unreachable', async () => {
-    fetchMock.mockRejectedValue(new Error('connection refused'))
-
-    const res = await request(app).get('/api/ai/providers/anthropic/models')
-
-    expect(res.status).toBe(503)
-  })
-
-  it('PUT /api/ai/providers/:providerId/key proxies the body to the agent as a POST', async () => {
-    fetchMock.mockResolvedValue({
-      status: 200,
-      json: async () => ({ ok: true }),
-    })
-
+  it('restores the page to the version right after an earlier change', async () => {
     const res = await request(app)
-      .put('/api/ai/providers/anthropic/key')
-      .send({ api_key: 'sk-test' })
-
+      .post(`/api/wikis/${wikiId}/pages/people%2Fdana/revert`)
+      .send({ revision_id: 'agent_add_1234' })
     expect(res.status).toBe(200)
-    expect(res.body).toEqual({ ok: true })
-    const [url, options] = fetchMock.mock.calls[0]
-    expect(url).toBe('http://localhost:8000/providers/anthropic/key')
-    expect(options.method).toBe('POST')
-    expect(JSON.parse(options.body)).toEqual({ api_key: 'sk-test' })
+    const text = fs.readFileSync(pagePath, 'utf-8')
+    expect(text).toContain('Director of Platform.')
+    expect(text).not.toContain('VP of Platform.')
+    expect(text).toContain('created: 2026-10-20\n')
+    const { revisions } = await history()
+    expect(revisions[0].type).toBe('revert')
   })
 
-  it('PUT /api/ai/providers/:providerId/key returns 503 when the agent is unreachable', async () => {
-    fetchMock.mockRejectedValue(new Error('connection refused'))
-
+  it('refuses to restore an old entry that has no full page text', async () => {
+    const changelogFile = path.join(base, 'wiki', '.changelog', '2026-10-19.json')
+    fs.writeFileSync(changelogFile, JSON.stringify([{
+      id: 'edit_old',
+      timestamp: '2026-10-19T10:00:00.000Z',
+      type: 'manual',
+      changes: [{ page: 'people/dana.md', revision: 1, hunks: [] }],
+      affected_pages: ['people/dana.md'],
+      user: 'user',
+    }]))
     const res = await request(app)
-      .put('/api/ai/providers/anthropic/key')
-      .send({ api_key: 'sk-test' })
+      .post(`/api/wikis/${wikiId}/pages/people%2Fdana/revert`)
+      .send({ revision_id: 'edit_old' })
+    expect(res.status).toBe(409)
+    const { revisions } = await history()
+    expect(revisions.find((r) => r.id === 'edit_old')?.restorable).toBe(false)
+  })
 
+  it('rejects a revert without a revision id', async () => {
+    const res = await request(app).post(`/api/wikis/${wikiId}/pages/people%2Fdana/revert`).send({})
+    expect(res.status).toBe(400)
+  })
+})
+
+describe('deleted pages', () => {
+  let wikiId: string
+  const base = path.join(tmpDir, 'deleted-pages-test')
+  const pagePath = path.join(base, 'wiki', 'people', 'marcus.md')
+  const deletedText = '---\ntitle: Marcus\nupdated: 2026-10-20\n---\nLikes chess.\n'
+
+  /** An AI Edit that deleted people/marcus.md, as the agent service records it. */
+  const writeDeleteEntry = (timestamp: string) =>
+    fs.writeFileSync(path.join(base, 'wiki', '.changelog', `${timestamp.slice(0, 10)}.json`), JSON.stringify([{
+      id: 'ai_bulk_del1',
+      timestamp,
+      type: 'ai_bulk',
+      instruction: 'identify duplicates → Make the changes you suggested.',
+      changes: [{
+        page: 'people/marcus.md', action: 'delete', revision: 2,
+        hunks: [{ line_start: 1, line_end: 5, before: deletedText, after: '' }],
+        before_content: deletedText, after_content: null,
+      }],
+      affected_pages: ['people/marcus.md'],
+      user: 'kiro',
+    }]))
+  const listDeleted = async () =>
+    (await request(app).get(`/api/wikis/${wikiId}/deleted-pages`)).body as {
+      pages: Array<{ page: string; slug: string; instruction?: string; content?: string }>
+    }
+
+  beforeAll(async () => {
+    makeWikiFolder(base)
+    fs.mkdirSync(path.join(base, 'wiki', '.changelog'), { recursive: true })
+    wikiId = await addWiki('Deleted Pages Test', base)
+  })
+  afterAll(async () => { await cleanup(wikiId) })
+
+  it('lists a page the history deleted, without its text', async () => {
+    writeDeleteEntry('2026-10-22T10:00:00.000000+00:00')
+    const { pages } = await listDeleted()
+    expect(pages).toEqual([expect.objectContaining({
+      page: 'people/marcus.md',
+      slug: 'people/marcus',
+      instruction: 'identify duplicates → Make the changes you suggested.',
+    })])
+    expect(pages[0].content).toBeUndefined()
+  })
+
+  it('restores the deleted page and records it in the page history', async () => {
+    const res = await request(app).post(`/api/wikis/${wikiId}/pages/people%2Fmarcus/restore`)
+    expect(res.status).toBe(200)
+    expect(res.body.slug).toBe('people/marcus')
+    const today = new Date().toISOString().split('T')[0]
+    expect(fs.readFileSync(pagePath, 'utf-8')).toBe(deletedText.replace('updated: 2026-10-20', `updated: ${today}`))
+    expect((await listDeleted()).pages).toEqual([])
+    const { revisions } = (await request(app).get(`/api/wikis/${wikiId}/pages/people%2Fmarcus/history`)).body as {
+      revisions: Array<{ type: string; action: string; restorable: boolean }>
+    }
+    expect(revisions[0]).toMatchObject({ type: 'revert', action: 'create', restorable: true })
+  })
+
+  it('refuses to restore over a page that exists', async () => {
+    const res = await request(app).post(`/api/wikis/${wikiId}/pages/people%2Fmarcus/restore`)
+    expect(res.status).toBe(409)
+  })
+
+  it('returns 404 for a page that was never deleted', async () => {
+    const res = await request(app).post(`/api/wikis/${wikiId}/pages/people%2Fnobody/restore`)
+    expect(res.status).toBe(404)
+  })
+
+  it('rejects a path outside the wiki', async () => {
+    const res = await request(app).post(`/api/wikis/${wikiId}/pages/..%2F..%2Fwiki/restore`)
+    expect([400, 404]).toContain(res.status)
+    expect(fs.readdirSync(base).sort()).toEqual(['raw', 'wiki', 'wiki.md'].filter((f) => fs.existsSync(path.join(base, f))))
+    expect(fs.existsSync(path.join(base, 'wiki', 'wiki.md'))).toBe(false)
+  })
+})
+
+// ── AI routes (proxied to the agent service) ──────────────────────────────────
+
+describe('AI routes', () => {
+  let wikiId: string
+  const base = path.join(tmpDir, 'ai-routes-test')
+
+  beforeAll(async () => {
+    makeWikiFolder(base)
+    fs.writeFileSync(path.join(base, 'raw', 'inbox', 'note.txt'), 'hello')
+    wikiId = await addWiki('AI Routes', base)
+  })
+  afterAll(async () => { await cleanup(wikiId) })
+
+  it('POST /api/ai/ask forwards the question and relays the answer', async () => {
+    resetAgentCalls()
+    agentReply = { status: 200, body: { answer: 'Dana leads it. [[dana]]', pages: [{ page: 'dana', title: 'Dana' }] } }
+    const res = await request(app).post('/api/ai/ask').send({ wiki_id: wikiId, question: 'Who leads platform?' })
+    expect(res.status).toBe(200)
+    expect(res.body.answer).toContain('[[dana]]')
+    expect(agentCalls()[0]).toMatchObject({ method: 'POST', url: '/ask', body: { wiki_id: wikiId, question: 'Who leads platform?' } })
+  })
+
+  it('copies the agent\'s error detail into error', async () => {
+    agentReply = { status: 401, body: { detail: 'Kiro CLI: not signed in' } }
+    const res = await request(app).post('/api/ai/ask').send({ wiki_id: wikiId, question: 'q' })
+    expect(res.status).toBe(401)
+    expect(res.body.error).toBe('Kiro CLI: not signed in')
+  })
+
+  it('forwards the create-wiki steps', async () => {
+    resetAgentCalls()
+    agentReply = { status: 200, body: { wiki_name: 'W', summary: 's', folders: [] } }
+    await request(app).post('/api/ai/wiki/propose-structure').send({ wiki_name: 'W', topics: ['a'], source_types: ['b'] })
+    agentReply = { status: 200, body: { ok: true, wiki_id: 'x', wiki_path: '/tmp/w', files_created: [] } }
+    await request(app).post('/api/ai/wiki/setup').send({ wiki_name: 'W' })
+    expect(agentCalls().map((c) => c.url)).toEqual(['/wiki/propose-structure', '/wiki/setup'])
+  })
+
+  it('POST /api/ai/ingest sends the inbox file\'s full path', async () => {
+    resetAgentCalls()
+    agentReply = { status: 200, body: { ok: true } }
+    const res = await request(app).post('/api/ai/ingest').send({ wiki_id: wikiId, file_name: 'note.txt' })
+    expect(res.status).toBe(200)
+    expect(agentCalls()[0].body).toEqual({ wiki_id: wikiId, file_path: path.join(base, 'raw', 'inbox', 'note.txt') })
+  })
+
+  it('POST /api/ai/ingest only accepts a file name in the inbox', async () => {
+    resetAgentCalls()
+    for (const name of ['../wiki/index.md', '/etc/passwd', '.hidden', 'missing.txt']) {
+      const res = await request(app).post('/api/ai/ingest').send({ wiki_id: wikiId, file_name: name })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    }
+    expect(agentCalls()).toHaveLength(0)
+  })
+
+  it('the removed search and settings routes are gone', async () => {
+    for (const route of ['/api/ai/search', '/api/ai/settings']) {
+      const res = await request(app).post(route).send({})
+      expect(res.status).toBe(404)
+    }
+  })
+
+  it('opens and closes a wiki for AI work, passing the view\'s session', async () => {
+    resetAgentCalls()
+    agentReply = { status: 200, body: { ok: true, open: wikiId } }
+    const opened = await request(app).post(`/api/ai/wikis/${wikiId}/open`).send({ session: 's1' })
+    expect(opened.status).toBe(200)
+    await request(app).post(`/api/ai/wikis/${wikiId}/close`).send({ session: 's1' })
+    expect(agentCalls().length).toBe(0) // both go to /wikis/..., filtered out above
+    const calls = allAgentCalls.filter((c) => c.url.endsWith('/open') || c.url.endsWith('/close'))
+    expect(calls).toEqual([
+      { method: 'POST', url: `/wikis/${wikiId}/open`, body: { session: 's1' } },
+      { method: 'POST', url: `/wikis/${wikiId}/close`, body: { session: 's1' } },
+    ])
+  })
+
+  it('refuses to open an unknown wiki or one without a session', async () => {
+    expect((await request(app).post('/api/ai/wikis/nope/open').send({ session: 's1' })).status).toBe(404)
+    expect((await request(app).post(`/api/ai/wikis/${wikiId}/open`).send({})).status).toBe(400)
+  })
+
+  // Last: stops the fake agent.
+  it('returns 503 when the agent service is not running', async () => {
+    await new Promise<void>((resolve) => fakeAgent.close(() => resolve()))
+    const res = await request(app).get('/api/ai/status')
     expect(res.status).toBe(503)
-    expect(res.body).toEqual({ error: 'Agent service not running' })
   })
 })

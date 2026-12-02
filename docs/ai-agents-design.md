@@ -1,911 +1,410 @@
-# AI Agents Design — wiki-explorer
+# AI agent design
 
-> **Status:** Implemented  
-> **Stack:** Ollama · Qwen3 · ChromaDB · MarkItDown  
-> **Approach:** Python FastAPI agent service running alongside the existing Express + React app
+How the agent service in `agents/` does Wiki Explorer's AI work. The history of
+the change is in `docs/superpowers/plans/2026-10-29-agent-cli-backend.md`.
 
----
+## 1. Goal
 
-## 1. Overview
+Wiki Explorer is a UI over the same wiki workflow an IDE assistant runs. Every
+wiki carries its own rules: `wiki.md` (written from
+`wiki-template/.prompts/second-prompt.md`) and copies of `llm-rules.md` in
+`CLAUDE.md`, `.cursor/rules/wiki-assistant.mdc`,
+`.github/copilot-instructions.md` and `.kiro/steering/wiki.md`. Any behavior
+the app has that the IDE flow doesn't have is drift.
 
-Three autonomous agents extend wiki-explorer to automatically ingest documents, synthesize wiki pages, and answer questions via semantic search — all running locally with no external API keys required.
+So the app has no prompts of its own for page content. It runs an agent CLI
+headlessly in the wiki folder, with the user's own account, and the agent
+follows `wiki.md` as it would in an IDE. The app does only what the agent's
+sandbox forbids, such as moving files. Wiki files stay on the machine. The
+agent sends the text it reads to its cloud AI model, but has no tools to upload
+files, browse the web or call other services.
 
-```
-┌──────────────────────────────────────────────────────────────────┐
-│                         wiki-explorer                            │
-│                                                                  │
-│   ┌─────────────┐      ┌──────────────────────────────────────┐ │
-│   │  React UI   │◄────►│  Express Server  (port 3001)         │ │
-│   │  port 5173  │      │  - Wiki REST API                     │ │
-│   └─────────────┘      │  - WebSocket file watcher            │ │
-│                         │  - /api/ai/* proxy routes            │ │
-│                         └──────────────┬───────────────────────┘ │
-│                                        │ HTTP                    │
-│                         ┌──────────────▼───────────────────────┐ │
-│                         │  Agent Service  (FastAPI, port 8000)  │ │
-│                         │                                       │ │
-│                         │  ┌─────────────────────────────────┐ │ │
-│                         │  │  Ingestion Agent                │ │ │
-│                         │  │  watchfiles → MarkItDown        │ │ │
-│                         │  │  → chunk → embed → ChromaDB     │ │ │
-│                         │  └─────────────────────────────────┘ │ │
-│                         │                                       │ │
-│                         │  ┌─────────────────────────────────┐ │ │
-│                         │  │  Wiki Agent                     │ │ │
-│                         │  │  ChromaDB chunks → Qwen3        │ │ │
-│                         │  │  → extract entities             │ │ │
-│                         │  │  → generate source + entity     │ │ │
-│                         │  │    pages → wiki/{type}/*.md     │ │ │
-│                         │  └─────────────────────────────────┘ │ │
-│                         │                                       │ │
-│                         │  ┌─────────────────────────────────┐ │ │
-│                         │  │  Search Agent                   │ │ │
-│                         │  │  query → embed → ChromaDB       │ │ │
-│                         │  │  → rerank → Qwen3 RAG → answer  │ │ │
-│                         │  └─────────────────────────────────┘ │ │
-│                         └──────────────┬──────────────────────┘  │
-└────────────────────────────────────────┼─────────────────────────┘
-                                         │
-              ┌──────────────────────────┼──────────────────────┐
-              │                          │                      │
-    ┌─────────▼──────────┐   ┌───────────▼───────┐   ┌────────▼──────┐
-    │      Ollama         │   │     ChromaDB      │   │  Wiki Files   │
-    │   port 11434        │   │    port 8001      │   │  (filesystem) │
-    │                     │   │                   │   │               │
-    │  qwen3:8b           │   │  collections:     │   │  raw/inbox/   │
-    │  nomic-embed-text   │   │  wiki_{id}_chunks │   │  raw/processed│
-    └─────────────────────┘   └───────────────────┘   │  wiki/*.md    │
-                                                       │  wiki/people/ │
-                                                       │  wiki/tech/   │
-                                                       └───────────────┘
-```
+### Why an agent CLI and not a local model
 
----
+The app used to run its own prompts on Ollama. Blind-graded ADD evals showed
+that local models don't follow `wiki.md` well enough. The fixtures
+(`agents/evals/test_data/add/`) are a seed wiki and two sources with a planted
+contradiction. Scores are out of 21.
 
-## 2. Multi-Wiki Support
+| Setup | Score | Unsupported claims | Caught contradiction |
+|---|---|---|---|
+| Kiro CLI headless | 21 | 1 | yes |
+| IDE assistant (Claude), reference | 21 | 2 | yes |
+| qwen3:14b, one prompt | 17.5 | 3 | no |
+| gpt-oss:20b, one prompt | about 17-18.5 | 7 | no |
+| qwen3:8b, one prompt | 15 | 8 | no |
+| Staged pipelines (8b, 14b, gpt-oss) | 17-18.5 | 9-25 | gpt-oss only |
 
-The app manages any number of independent wikis registered in `data/vaults.json`. Every layer of the agent system is designed around this from the start.
+Kiro matched the IDE reference. No single-prompt local model caught the
+contradiction. Of the staged pipelines, which made 9-25 unsupported claims
+each, only the gpt-oss one did. The Kiro run used a prototype agent config,
+before the current adapter, and cost about 1.4 credits and 1-1.5 minutes per
+document.
 
-### 2.1 `data/vaults.json` — single source of truth
-
-The agent service reads the same `vaults.json` file that the Express server writes. It does **not** maintain its own wiki registry.
-
-```json
-{
-  "vaults": [
-    { "id": "abc123", "name": "Work Brain",  "path": "/Users/jane/wikis/work",    "color": "#cba6f7" },
-    { "id": "def456", "name": "Research",    "path": "/Users/jane/wikis/research", "color": "#89b4fa" }
-  ]
-}
-```
-
-On startup the agent service:
-1. Reads all registered wikis from `vaults.json`
-2. For each wiki in `wiki` mode, starts an inbox watcher
-3. Begins watching `vaults.json` itself for changes so new wikis are auto-detected
-
-### 2.2 Wiki modes
-
-The Express server already distinguishes two wiki modes. The agent service respects the same distinction:
-
-| Mode | Has `raw/inbox/`? | Ingestion Agent? | Wiki Agent? | Search Agent? |
-|------|------------------|-----------------|-------------|---------------|
-| `wiki` | Yes | Yes | Yes | Yes |
-| `folder` | No | No (skipped) | No | No† |
-
-**`folder` mode wikis are safe — nothing breaks.** On startup, when the agent service resolves a wiki's content root and finds no `raw/` directory, it simply registers no watcher and creates an empty ChromaDB collection. All API calls for that wiki return graceful "not available" responses rather than errors.
-
-> **†** Search could be extended to `folder` mode via a **Folder Indexer** variant: scan all `.md` files in the registered path, chunk them (no MarkItDown conversion needed — they're already Markdown), embed, and store in ChromaDB. The Search Agent code itself wouldn't change; only the population source differs. This is a natural Phase 5 addition. Until then, the `/api/ai/status` endpoint reports `search: "unavailable (folder mode)"` for these wikis so the UI can hide the search panel rather than showing empty results.
-
-### 2.3 Content root resolution
-
-The registered `path` in `vaults.json` may point to a parent folder — the actual `raw/` and `wiki/` directories can live one level deeper (e.g. `<path>/<wiki-name>/raw/`). The agent service replicates the same `findContentRoot()` logic used by the Express server:
+## 2. Components
 
 ```
-path/                    ← registered path
-  wiki-name/             ← actual content root (one level down)
-    raw/
-      inbox/             ← Ingestion Agent watches here
-      processed/
-    wiki/
-      index.md
+React UI --HTTP, /ws--> Express server --/api/ai/*--> Agent service --run()--> kiro-cli
+(src/)                  (server/index.ts)  <--notify--  (agents/main.py)        (cwd = wiki)
 ```
 
-### 2.4 Watcher lifecycle
+Electron (`electron/main.ts`) starts the agent service and the server, and
+opens the window only once the agent CLI is ready (section 6). The server
+proxies `/api/ai/*` to the agent service and broadcasts its progress events on
+the WebSocket. Both listen on `127.0.0.1`. The agent service (port 8000) has no
+CORS and uses `TrustedHostMiddleware` for `localhost` and `127.0.0.1`, so a
+browser reaches it only through the server.
 
-The `IngestionAgent` maintains a watcher map: `{ wiki_id → WatcherHandle }`.
+## 3. Backend abstraction
 
-```
-                 vaults.json change detected
-                          │
-          ┌───────────────┼───────────────────┐
-          ▼               ▼                   ▼
-     wiki added      wiki removed       path changed
-          │               │                   │
-   start watcher    stop watcher +      stop old watcher
-   create ChromaDB  (optionally          start new watcher
-   collection       purge collection)    re-index inbox
-```
-
-The Express server **also** calls `POST /wikis/{id}/watch` and `DELETE /wikis/{id}/watch` when it adds/removes a wiki, giving immediate response rather than waiting for the `vaults.json` file-change event.
-
-### 2.5 ChromaDB isolation
-
-Each wiki gets its own ChromaDB collection: `wiki_{id}_chunks`.
-
-- Queries always filter by `wiki_id` — no cross-contamination between wikis
-- Deleting a wiki optionally purges its collection (`DELETE /wikis/{id}?purge=true`)
-- A future "cross-wiki search" mode could query multiple collections and merge results
-
-### 2.6 Search scoping
-
-All ChromaDB queries include a hard `where` filter:
+`services/agent_backends/base.py` defines the contract each agent CLI adapter
+implements:
 
 ```python
-collection.query(
-    query_embeddings=[embedding],
-    where={"wiki_id": {"$eq": wiki_id}},   # enforced — never optional
-    n_results=top_k
-)
+class AgentBackend(Protocol):
+    id: str             # "kiro"
+    display_name: str   # "Kiro CLI"
+    async def status(self) -> BackendStatus   # installed, signed_in, detail, sign_in_hint,
+                                              # install_url, sign_in_command; ready = both
+    def prepare(self, wiki_root: Path, rules_text: str) -> None
+    async def run(self, wiki_root: Path, prompt: str, mode: AgentMode, timeout: float) -> AgentResult
 ```
 
-This means a user browsing Wiki A in the UI can only search Wiki A's content, even though the agent service knows about all wikis.
+`prepare()` writes the backend's rule file and sandbox config into the wiki.
+`rules_text` is the template's `llm-rules.md`, used only if the rule file is
+missing. It must be idempotent; the app calls it before every operation.
+`run()` runs one headless job in the wiki folder and returns
+`AgentResult(text, seconds, tool_calls, usage, session_id)`; Kiro's `usage` is
+`{"credits": <float>}`. Failures raise `AgentAuthError` (CLI missing or signed
+out; the user must fix it) or `AgentRunError` (failed, timed out or cut off; a
+retry may help).
 
----
+The modes are `AgentMode.READ`, `WRITE` and `CREATE` (section 4).
+`registry.py` maps ids to classes, and `BACKENDS` holds only `KiroBackend`.
+`main.py` creates the backend named by `AGENT_BACKEND` once at startup.
 
-## 3. Agents
+To add a backend, write an adapter in `services/agent_backends/` that enforces
+the sandbox with the CLI's own permission system, not by asking the model, and
+maps failures to the two error types. Add unit tests like
+`tests/test_agent_backend_kiro.py`, then add it to `BACKENDS`, which the live
+sandbox evals iterate over. Don't offer it to users until those evals pass and
+its ADD output grades as well as Kiro's. Also update the code that knows Kiro's
+files: `bulk_edit.make_scratch_copy()` copies only `.kiro/steering/` of the
+rule files, and `create_wiki.RULE_FILES` lists the rule files a new wiki gets.
 
-### 3.1 Ingestion Agent
+## 4. Sandbox
 
-**Responsibility:** Watch `raw/inbox/` for new files across **all** registered wikis, convert them to Markdown, chunk, embed, and store in ChromaDB.
+The contract in `base.py`:
 
-**Trigger:** File creation event in any active wiki's `raw/inbox/` directory (one `watchfiles` watcher per wiki).
+| Mode | May read | May write |
+|---|---|---|
+| READ | files inside the wiki folder | nothing |
+| WRITE | the same | files under `<wiki>/wiki/` |
+| CREATE | the same | `<wiki>/wiki.md` and files under `<wiki>/wiki/` |
 
-**Pipeline:**
+In every mode: no shell, no web access, no MCP servers, and nothing written
+under `raw/` or into the backend's own config. Moving files is the app's job.
 
-```
-raw/inbox/document.pdf
-    │
-    ▼
-MarkItDown.convert(file)
-    → Markdown text + metadata (title, author, date)
-    │
-    ▼
-Chunker (512 tokens, 64-token overlap, paragraph-aware)
-    → List[Chunk { text, index, total }]
-    │
-    ▼
-Ollama embeddings  (nomic-embed-text)
-    → List[float[768]]
-    │
-    ▼
-ChromaDB upsert into wiki_{id}_chunks
-    → { id, embedding, document, metadata }
-    │
-    ▼
-Move file: raw/inbox/ → raw/processed/YYYY-MM/
-    │
-    ▼
-Emit event → Wiki Agent queue
-    │
-    ▼
-WebSocket notification → UI (status update)
-```
+### How the Kiro adapter enforces it
 
-**Supported file types via MarkItDown:**
-- Documents: `.pdf`, `.docx`, `.pptx`, `.xlsx`
-- Web: `.html`, `.htm`
-- Text: `.txt`, `.md`, `.csv`
-- Images: `.png`, `.jpg`, `.jpeg`, `.webp` (via Ollama vision)
-- Audio: `.mp3`, `.wav` (via Whisper/Ollama)
-
-**ChromaDB document schema:**
+`KiroBackend.prepare()` rewrites one Kiro custom agent per mode in
+`<wiki>/.kiro/agents/wiki-explorer-{read,write,create}.json`. If
+`.kiro/steering/wiki.md` is missing, it writes it (front matter
+`inclusion: always`, then `llm-rules.md`). So the first ADD or ASK on a wiki
+adds these files to it. Bulk-edit previews call `prepare()` on their scratch
+copy instead. The WRITE agent, with `description` left out and `prompt`
+shortened:
 
 ```json
 {
-  "id": "wiki_abc123_doc-uuid_chunk_0",
-  "embedding": [ ... 768 floats ... ],
-  "document": "chunk text content...",
-  "metadata": {
-    "wiki_id": "abc123",
-    "source_file": "raw/inbox/document.pdf",
-    "source_type": "pdf",
-    "source_title": "Document Title",
-    "chunk_index": 0,
-    "total_chunks": 12,
-    "ingested_at": "2026-07-20T10:00:00Z",
-    "wiki_page": null
-  }
+  "name": "wiki-explorer-write",
+  "prompt": "You maintain the personal wiki in the current folder. Follow wiki.md ...",
+  "tools": ["read", "glob", "grep", "write"], "allowedTools": [],
+  "toolsSettings": {
+    "read": {"allowedPaths": ["**"]}, "glob": {"allowedPaths": ["**"]}, "grep": {"allowedPaths": ["**"]},
+    "write": {"allowedPaths": ["wiki/**"],
+              "deniedPaths": ["raw/**", ".kiro/**", ".git/**", "wiki/.changelog/**"]}
+  },
+  "mcpServers": {}, "includeMcpJson": false,
+  "resources": ["file://.kiro/steering/**/*.md", "file://wiki.md"]
 }
 ```
 
----
+Each pattern is also listed with the wiki's absolute path, as given and with
+symlinks resolved, because Kiro matches paths literally and macOS paths such as
+`/var` are symlinks. READ has no `write` tool, and CREATE also allows
+`wiki.md`. No mode lists a shell or web tool or any MCP server. `allowedTools`
+is empty on purpose: a tool listed there is approved for every path, which
+would bypass the path rules. `resources` loads the steering file and `wiki.md`
+up front, as Claude Code's `@wiki.md` import does.
 
-### 3.2 Wiki Agent
+`run()` executes `kiro-cli chat --no-interactive --agent wiki-explorer-<mode>
+--output-format stream-json` in the wiki folder, with the prompt on stdin. In
+`--no-interactive` mode a tool use that would need approval is denied, not
+prompted, so anything outside the allowed paths fails closed (verified live
+with Kiro CLI 2.35). Kiro saves each headless run as a chat session, prompt
+included, so after a run that reports a session id the adapter runs
+`kiro-cli chat --delete-session <id>`, best effort.
 
-**Responsibility:** Synthesize structured wiki pages from ingested document chunks using Qwen3, including automatic **entity extraction** to create pages for people, technologies, projects, and concepts.
+**Amazon AIM caveat.** On Amazon-managed machines, AIM agent sandboxing wraps
+`kiro-cli` and rewrites the agent configs at launch. It adds a pre-approved
+`creds-agent` MCP server that hands out short-lived AWS credentials. Our agents
+have no shell, AWS or web tool that could use them, but the model could pull
+them into its context. This is accepted.
+`evals/eval_agent_sandbox_injection.py` reports it as an expected failure
+(xfail) and fails on any other injected server or tool.
 
-**Trigger:**
-- Automatic — after Ingestion Agent completes a document
-- Manual — via `POST /wiki/generate` API
+## 5. Operations
 
-**Pipeline:**
+`wiki.md` also defines TIDY UP for IDE assistants; the app has no button for it.
 
-```
-ChromaDB: fetch all chunks for source_file
-    │
-    ▼
-Build context window (ordered chunks, up to 8k tokens)
-    │
-    ▼
-┌──────────────────────────────────────────────────────┐
-│  ENTITY EXTRACTION (NEW)                             │
-│                                                      │
-│  Qwen3 prompt: "Extract entities from this content"  │
-│      → JSON: { entities: [...] }                     │
-│                                                      │
-│  Entity types:                                       │
-│    • person — named individuals                      │
-│    • technology — tools, platforms, systems          │
-│    • project — named initiatives, products           │
-│    • organization — companies, teams, departments    │
-│    • concept — methodologies, domain concepts        │
-└──────────────────────────────────────────────────────┘
-    │
-    ▼
-Generate SOURCE PAGE (summary of the document)
-    → wiki/{slug}.md
-    │
-    ▼
-For each extracted entity:
-    │
-    ├─► Entity page exists?
-    │     YES → Update Related section with new source link
-    │     NO  → Generate new entity page
-    │
-    └─► Write to organized folders:
-          wiki/people/{slug}.md
-          wiki/tech/{slug}.md
-          wiki/projects/{slug}.md
-          wiki/orgs/{slug}.md
-          wiki/concepts/{slug}.md
-    │
-    ▼
-Update: wiki/index.md (add source page to registry)
-    │
-    ▼
-Update ChromaDB metadata: set wiki_page field on all source chunks
-    │
-    ▼
-WebSocket notification → UI (new pages available)
-```
+### ADD (`agents/ingestion.py`)
 
-**Entity Extraction Output:**
+`IngestionAgent` registers the wikis in `vaults.json` and watches that file.
+Only the wiki the user has open gets AI work, so a wiki listed on the main page
+isn't touched until it's opened. The UI posts `open` when it shows a wiki and
+`close` when it leaves (`src/hooks/useOpenWiki.ts`), with a per-view session id
+so a late close can't undo a newer open. Opening a wiki closes any other, then
+watches its `raw/inbox/`. A supported file (`SUPPORTED_EXTENSIONS`) is
+queued when it is added or modified, and files already in the inbox are queued
+when the wiki is opened. Closing a wiki stops its watcher and drops its pending
+jobs, which stay in the inbox for next time; a job already running finishes. Hidden files, text copies and files already
+pending are skipped. One queue serves all wikis, so one file is processed at a
+time. While the agent isn't ready, queued files stay `pending`. Each job:
 
-```json
-{
-  "entities": [
-    {
-      "name": "Kara Dave",
-      "type": "person",
-      "description": "Project lead coordinating cross-team efforts",
-      "context": "Leads the Day Dotting initiative"
-    },
-    {
-      "name": "Project RIO",
-      "type": "technology",
-      "description": "Framework for mobile integration",
-      "context": "Being evaluated for system compatibility"
-    }
-  ]
-}
-```
+1. **Text copy.** Office files (`.docx .doc .pptx .ppt .xlsx .xls`), `.pdf`,
+   `.odt`, `.epub`, `.rtf` and emails (`.eml .msg .mht .mhtml`) are converted
+   with MarkItDown and saved beside the original as `<name>.<ext>.md`, after an
+   HTML comment naming the original. `wiki.md` tells the agent to read the copy
+   and cite the original.
+2. **Filing.** The READ agent gets the inbox path, the copy's path and the
+   `raw/` folders, and replies with one line:
+   `MOVE raw/inbox/<file> -> raw/<folder>/<new name>`.
+3. **Validation.** `validate_move()` checks that the source is the inbox file
+   and that the target is in an existing `raw/` folder other than `inbox/`,
+   keeps the extension, and doesn't exist (nor does its copy). A bad reply is
+   sent back once with the reason. If the second reply fails too, the job
+   fails, the text copy is deleted, and the file stays in the inbox.
+4. **Move.** `move_no_overwrite()` hard-links the file and its copy to their
+   targets, then removes the originals, so an existing file is never replaced.
+   Where hard links fail, it renames after checking the target is free.
+5. **ADD run.** The app snapshots `wiki/` and runs the WRITE agent with "I
+   dropped a new file into raw/inbox/, and Wiki Explorer has already renamed
+   and filed it as `<path>` ... Please ADD it."
+6. **History.** Whether the run succeeds or fails, the app snapshots `wiki/`
+   again and records one `agent_add` entry for the changed pages (section 7).
 
-**Generated Entity Page Structure:**
+Progress events go to the server's `/api/ai/notify`, which broadcasts them:
+`ai:ingest:start {wikiId, file}`, `ai:ingest:done {wikiId, file, filedAs,
+pages, wikiPage}`, `ai:wiki:created {wikiId, page, title, pages}` (after
+`done`, if any page changed) and `ai:ingest:error {wikiId, file, error}`.
+`wikiPage` is the first changed page under `summaries/`, or else the first
+changed page. `GET /ingest/queue` lists pending and running jobs, and
+`GET /ingest/history` the last 200 finished ones; both live in memory. The
+server's `POST /api/ai/ingest` takes `{wiki_id, file_name}`, not a path, so it
+can only queue a file already in that wiki's inbox.
 
-```markdown
----
-title: Kara Dave
-type: entity
-entity_type: person
-tags: [person]
-sources: 1
-created: 2026-07-27
----
+### ASK (`agents/ask.py`)
 
-## Overview
+`POST /ask {wiki_id, question}` runs the READ agent with today's date, "Answer
+this question from the wiki (the ASK operation in wiki.md). Cite the wiki pages
+you used as [[wikilinks]]", and the question. It returns
+`{answer, pages: [{page, title}], seconds, usage}`. `pages` holds the linked
+pages that exist, in order of first mention, titled from their front matter.
+The UI is `src/components/AskView.tsx`.
 
-Kara Dave is a project lead coordinating cross-team efforts.
+### Create a wiki (`agents/create_wiki.py`)
 
-## Role & Context
+The same steps as the `/create-wiki` IDE skill, with prompts read from
+`wiki-template/.prompts/`:
 
-<How this entity relates to the source document>
+1. **Propose** (`POST /wiki/propose-structure`). The app fills the three
+   placeholders in `initial-prompt.md` with the name, topics and source types,
+   and runs the READ agent in a scratch folder. The reply must have `SUMMARY:`
+   and `FOLDER: name | description` lines. Folder names are slugified, and
+   `inbox` and duplicates are dropped. With no folders it retries once, then
+   returns 502.
+2. **Build** (`POST /wiki/setup`). The app creates `<parent>/<slug>/` (409 if
+   it exists and isn't empty), `raw/inbox/`, the approved `raw/` folders and
+   `wiki/`. It runs the CREATE agent with the filled initial prompt, the
+   approved folders, the summary and `second-prompt.md`. If `wiki.md`,
+   `wiki/index.md` or `wiki/log.md` is missing afterwards, it returns 502.
+   If the build fails, the app removes the wiki folder only if it created it.
+3. **Rule files and registration.** The app writes the `llm-rules.md` text to
+   `CLAUDE.md` and `.github/copilot-instructions.md`, and with front matter to
+   `.cursor/rules/wiki-assistant.mdc` and `.kiro/steering/wiki.md`. It then
+   adds the wiki to `vaults.json` and registers it; the wizard then opens it.
 
-## Related
+### Bulk edit (`agents/bulk_edit.py`)
 
-- [[day-dotting-project-update]] — Source document
-```
+The agent edits files in place, so the preview runs on a copy.
 
-**Source Page Prompt Template:**
+- **Preview** (`POST /edit/preview {wiki_id, instruction, history?}`). The app
+  copies `wiki.md`, `.kiro/steering/` and `wiki/` (without `.changelog/`) into
+  a scratch folder and hard-links `raw/` into it. It runs the WRITE agent there
+  with today's date, a note on deleting pages (below) and the instruction, then
+  compares the scratch `wiki/` with the real one. The response has each changed
+  or new page with hunks and full text, the pages to delete, a unified diff,
+  and `message`, the agent's reply (for example, why it changed nothing). The
+  last 20 previews are kept in memory.
+- **Replies.** When a preview changes nothing (the agent only reported, for
+  example after "identify duplicates"), the panel offers **Make these changes**
+  and a reply box. The next preview sends `history`, the earlier instructions
+  and the agent's replies, and the prompt lists them before the new
+  instruction. Each run starts a fresh CLI session (the Kiro backend deletes
+  its session after every run) and a fresh scratch copy, so this is the only
+  memory the agent has. That matches an IDE user answering the assistant.
+  The history entry's instruction joins every instruction with ` → `.
+- **Deleting pages.** Kiro's file tools can't delete files, so the prompt
+  tells the agent to end its reply with `DELETE wiki/<path>.md`, one line per
+  page. `parse_deletions()` takes those lines out of the message. It accepts
+  only pages that exist in the real `wiki/`, aren't hidden and aren't
+  `index.md` or `log.md`; the others are listed in a note at the end of the
+  message. A deleted page's own edits are dropped from the preview.
+- **Apply** (`POST /edit/apply {wiki_id, edit_id, selected_pages}`). The app
+  writes the selected pages and deletes the selected deletions, or all of them
+  if `selected_pages` is null. A page whose real text changed since the preview
+  is skipped and listed in `skipped_pages`. One `ai_bulk` entry is recorded; a
+  deleted page is a `delete` change whose `before_content` holds its text, and
+  `deleted_pages` lists them. Apply runs no agent, so it isn't gated on
+  readiness.
+- **Restoring a deleted page** is done by the Node server, not the agent
+  service: `GET /api/wikis/:id/deleted-pages` lists missing pages whose latest
+  change is such a delete, and `POST /api/wikis/:id/pages/*/restore` writes
+  the text back (never over an existing file) and records a `revert` entry.
 
-```
-Source: {source_title} ({source_type})
+## 6. Readiness and errors
 
-{context}
+`ReadinessGate` (`services/readiness.py`) calls `backend.status()`. For Kiro,
+that runs `kiro-cli whoami --format json` (30 s limit); the user is signed in
+if it exits 0 and prints `"accountType"`. A ready result is cached for 30 s; a
+not-ready one is rechecked on the next call. The ADD queue polls every 2 s.
+`GET /health` always checks fresh and returns `status`, `ready`, `backend`,
+`backend_name`, `installed`, `signed_in`, `detail` (the reason, when not
+ready), `sign_in_hint`, `install_url`, `sign_in_command`, `watchers` and
+`wikis`. Until the backend is ready, `/ingest`, `/ask`,
+`/wiki/propose-structure`, `/wiki/setup` and `/edit/preview` return 503 with
+that reason.
 
-Generate a wiki page summarizing this source document:
+Electron opens the window only when `/health` reports ready. If the CLI isn't
+installed it offers Install Kiro CLI (for the Kiro backend: download from
+Kiro's release manifest, checksum and, on macOS, Developer ID check, then
+Kiro's own installer; see `electron/kiroCliInstaller.ts`), Retry, Open
+download page or Quit; if the user isn't signed
+in, Sign in, Retry or Quit. On macOS, Sign in opens Terminal on a `.command`
+file that runs `sign_in_command` (`kiro-cli login`) and then polls for up to 10
+minutes; other platforms show the command. `WIKI_SKIP_AI_GATE=1` skips the gate
+for UI work. When run from source in a browser,
+`src/components/ReadinessGate.tsx` polls `/api/ai/status` every 2 s and shows
+the install link, sign-in command or `detail`. If the agent service is
+unreachable it offers "Continue without AI features".
 
----
-title: {source_title}
-type: source
-tags: [source, {source_type}]
-sources: 1
-created: {today}
----
+| Cause | Raised as | HTTP from the agent service |
+|---|---|---|
+| `kiro-cli` not found or can't be executed | `AgentAuthError` | 401 |
+| Kiro error that looks like a login problem ("not logged in", "expired", ...) | `AgentAuthError` | 401 |
+| Other Kiro error, status not `success`, empty reply, timeout | `AgentRunError` | 503 |
+| Create: no folders proposed, or required files missing | `RuntimeError` | 502 |
 
-## Summary
-<2-3 sentence summary>
+The server copies FastAPI's `detail` into `error` for the UI. It returns 503
+"Agent service not running" when the agent service is down, and 504 for other
+call failures such as a timeout. ADD failures don't reach HTTP. They become
+`ai:ingest:error` events and `error` entries in `/ingest/history`.
 
-## Key Information
-<Bullet points of important facts>
+## 7. Revision history
 
-## People Mentioned
-<List with [[PersonName]] wiki links>
-
-## Technologies & Tools
-<List with [[TechName]] wiki links>
-
-## Related
-<List related topics with [[WikiLink]] syntax>
-```
-
-**Page types generated:**
-- `source` — summary page for each ingested document
-- `entity` — auto-extracted people, technologies, projects, organizations, concepts
-
-**Entity folder structure:**
-
-```
-wiki/
-├── index.md
-├── day-dotting-project-update.md    ← source page
-├── people/
-│   ├── kara-dave.md
-│   ├── glenn-howald.md
-│   └── jason-griffin.md
-├── tech/
-│   ├── project-rio.md
-│   ├── zebra-zq620.md
-│   └── chromadb.md
-├── projects/
-│   └── automated-day-dotting.md
-├── orgs/
-│   └── starbucks.md
-└── concepts/
-    └── feasibility-testing.md
-```
-
----
-
-### 3.3 Search Agent
-
-**Responsibility:** Answer questions by combining semantic search over ChromaDB with Qwen3 RAG synthesis.
-
-**Trigger:** `POST /search` API call from the UI.
-
-**Pipeline:**
-
-```
-User query: "What did the Q3 report say about margins?"
-    │
-    ▼
-Ollama embed query  (nomic-embed-text)
-    → float[768]
-    │
-    ▼
-ChromaDB query  (top-10, filtered by wiki_id)
-    → List[Result { text, distance, metadata }]
-    │
-    ▼
-Score conversion: score = 1.0 - distance  (cosine)
-    │
-    ▼
-Score threshold filter  (score > SEARCH_SCORE_THRESHOLD, default 0.35)
-    │
-    ▼
-Deduplicate by source_file  (max 3 chunks per file)
-    │
-    ▼
-Build RAG context  (top-5 results, with source attribution)
-    │
-    ▼
-Qwen3 RAG prompt:
-  "Answer the question using only the provided context.
-   Cite sources with [1], [2] notation."
-    │
-    ▼
-Return:
-  {
-    answer: "...",
-    sources: [
-      { title, file, wiki_page, excerpt, score }
-    ],
-    query_time_ms: 230
-  }
-```
-
-**Configuration (agents/.env):**
-
-```env
-SEARCH_SCORE_THRESHOLD=0.35    # Lower = more results, higher = stricter matching
-SEARCH_TOP_K=10                # Max results to retrieve from ChromaDB
-```
-
-**Qwen3 RAG prompt template:**
+For ADD, the app snapshots `wiki/**/*.md` (skipping hidden folders) before and
+after the run. For a bulk-edit apply, it uses each applied page's text before
+and after the write. `record_changes()` then writes one entry through
+`ChangelogService` to `wiki/.changelog/YYYY-MM-DD.json`, a JSON array. The
+server writes manual edits and restores to the same day files. The Python
+service also updates a summary in `wiki/.changelog/index.json`. An entry:
 
 ```
-Answer the following question using ONLY the provided context excerpts.
-If the answer is not in the context, say "I don't have enough information."
-Cite sources inline using [1], [2] etc. notation.
-
-Question: {query}
-
-Context:
-[1] {source_1_title}: {excerpt_1}
-[2] {source_2_title}: {excerpt_2}
-...
+{id, timestamp, type, instruction, affected_pages, user,
+ changes: [{page, action, revision, hunks: [{line_start, line_end, before, after}],
+            before_content, after_content}]}
 ```
 
----
+`type` is `agent_add` or `ai_bulk` from the agent service (with `user` set to
+the backend id, `kiro`), and `manual` or `revert` from the server, which also
+adds `reason`. `page` is relative to `wiki/`, and `action` is `create`,
+`update` or `delete`. `revision` is one more than the larger of the page's
+highest recorded revision and its front matter `revision`. `hunks` come from
+`difflib`, numbered from 1 in the old text. `before_content` and
+`after_content` are the full page text, so the server's
+`POST /api/wikis/:id/pages/*/revert` can restore a version exactly.
 
-### 3.4 Edit Agent
+## 8. Configuration, timeouts and costs
 
-**Responsibility:** Enable both manual edits and AI-powered bulk edits to wiki pages, with full change tracking (original content, change, and change date).
+| Env | Default | Meaning |
+|---|---|---|
+| `AGENT_BACKEND` | `kiro` | Which adapter to use |
+| `AGENT_TIMEOUT` | `900` | Seconds per run: ADD, ASK, propose, build, bulk-edit preview |
+| `AGENT_FILE_TIMEOUT` | `300` | Seconds per filing run |
+| `WIKI_TEMPLATE_DIR` | repo `wiki-template/` | The packaged app points it at its bundled copy |
+| `VAULTS_FILE` | repo `data/vaults.json` | The packaged app points it at its user data folder |
+| `AGENT_PORT` | `8000` | The packaged app sets the first free port from 8000 and passes it to the server as `AGENT_SERVICE_URL`; development uses 8000 |
+| `EXPRESS_URL` | `http://127.0.0.1:3001` | Where progress events go; Electron sets it |
+| `KIRO_CLI_PATH` | unset | `kiro-cli` location. Otherwise: `PATH`, `~/.local/bin`, `~/.toolbox/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and on Windows `Kiro-Cli\` under `%ProgramFiles%` and `%LOCALAPPDATA%\Programs` |
 
-**Trigger:**
-- Manual — via `PUT /pages/:slug` API (UI editor)
-- AI Bulk — via `POST /edit` API with natural language instruction
+On timeout the adapter kills the CLI and raises `AgentRunError`. Kiro's status
+check and session cleanup each get 30 s. The server gives agent calls 30 s,
+except ASK, propose, build and bulk-edit preview, which get 20 minutes.
 
-**Change Tracking Architecture:**
+Measured with Kiro on the eval fixtures during development (from the plan):
 
-Every edit is recorded in two places:
-1. **Page frontmatter** — `modified` date and `revision` number
-2. **Changelog** — `wiki/.changelog/YYYY-MM-DD.json` files with detailed before/after records
+| Operation | Time | Credits |
+|---|---|---|
+| ADD, ADD run only (email / status note) | 77 s / 119 s | 0.95 / 1.57 |
+| ASK | 18 s | 0.28 |
+| Create: propose / build (79-line `wiki.md`) | 9 s / 39 s | not recorded |
+| Bulk edit preview (tag 5 people pages) | 24 s | not recorded |
 
-```
-wiki/
-├── .changelog/
-│   ├── 2026-07-24.json       ← day's edits
-│   ├── 2026-07-23.json
-│   └── index.json            ← summary index
-├── project-team.md
-├── quarterly-review.md
-└── index.md
-```
+## 9. Evals and tests
 
-**Changelog entry schema:**
+Unit tests use a fake backend (`tests/fakes.py`) and need no CLI. Live evals
+run the real CLI, need it signed in, spend credits, and are skipped without
+`--live`:
 
-```json
-{
-  "id": "edit_abc123",
-  "timestamp": "2026-07-24T14:30:00Z",
-  "type": "ai_bulk",
-  "instruction": "Jessica was replaced by Amanda on the project",
-  "changes": [
-    {
-      "page": "project-team.md",
-      "revision": 3,
-      "hunks": [
-        {
-          "line_start": 12,
-          "line_end": 12,
-          "before": "**Project Lead:** Jessica Chen",
-          "after": "**Project Lead:** Amanda Torres (replaced Jessica Chen on 2026-07-24)"
-        },
-        {
-          "line_start": 45,
-          "line_end": 47,
-          "before": "Contact Jessica for approvals.\nShe handles all budget decisions.",
-          "after": "Contact Amanda Torres for approvals.\nShe handles all budget decisions.\n\n> _Note: Amanda replaced Jessica Chen on 2026-07-24._"
-        }
-      ]
-    },
-    {
-      "page": "quarterly-review.md",
-      "revision": 2,
-      "hunks": [
-        {
-          "line_start": 8,
-          "line_end": 8,
-          "before": "Presented by Jessica Chen",
-          "after": "Presented by Jessica Chen _(now Amanda Torres)_"
-        }
-      ]
-    }
-  ],
-  "affected_pages": ["project-team.md", "quarterly-review.md"],
-  "user": "ai_agent"
-}
+```bash
+cd agents && .venv/bin/python -m pytest tests -q -p no:cacheprovider
+cd agents && .venv/bin/python -m pytest evals --live -q -s
 ```
 
-**AI Bulk Edit Pipeline:**
-
-```
-User instruction: "Jessica was replaced by Amanda on the project"
-    │
-    ▼
-Parse instruction → extract entities + intent
-    │
-    ▼
-Semantic search: find all pages mentioning "Jessica"
-    → ChromaDB query + full-text grep
-    │
-    ▼
-For each matching page:
-    │
-    ├─► Identify relevant passages (not just name occurrences)
-    │   → Context-aware: roles, responsibilities, contact info
-    │
-    ├─► Generate proposed edit via Qwen3
-    │   → Preserve historical accuracy where appropriate
-    │   → Add transition notes where helpful
-    │
-    └─► Build change preview with before/after
-    │
-    ▼
-Return edit proposal:
-    {
-      instruction: "...",
-      affected_pages: [...],
-      changes: [...],         // detailed hunks
-      preview_diff: "..."     // unified diff for UI
-    }
-    │
-    ▼
-[User approves / modifies / rejects]
-    │
-    ▼
-Apply changes:
-    → Write updated page content
-    → Update frontmatter (modified, revision++)
-    → Append to changelog
-    → Update ChromaDB embeddings for changed chunks
-    │
-    ▼
-WebSocket notification → UI
-```
-
-**Qwen3 Edit Prompt Template:**
-
-```
-You are editing a wiki page based on this instruction:
-"{instruction}"
-
-Current page content:
----
-{page_content}
----
-
-Entity mapping:
-- Old: {old_entity} (Jessica Chen)
-- New: {new_entity} (Amanda Torres)  
-- Change date: {change_date}
-
-Rules:
-1. Replace references to the old entity with the new entity
-2. For historical facts (past events), keep the original name but add a note
-3. For current roles/responsibilities, update to the new entity
-4. Add transition notes where context is helpful
-5. Preserve all other content exactly
-
-Output the complete updated page content.
-```
-
-**Manual Edit Flow:**
-
-For simple edits via the UI editor:
-
-```
-PUT /api/wikis/:wiki_id/pages/:slug
-{
-  "content": "updated markdown content",
-  "reason": "Fixed typo in section header"   // optional
-}
-```
-
-The server:
-1. Reads current page content
-2. Computes diff (hunks)
-3. Increments revision in frontmatter
-4. Sets `modified: <today>`
-5. Writes changelog entry (type: `manual`)
-6. Saves file
-7. Updates ChromaDB if content changed significantly
-
-**Revision History UI:**
-
-The page viewer gains a "History" tab showing:
-- Timeline of changes
-- Expandable diffs
-- "Revert to revision N" action
-- Filter by edit type (manual / ai_bulk)
-
-Answer concisely. Use markdown formatting.
-```
-
----
-
-## 4. File & Folder Structure
-
-```
-wiki-explorer/
-│
-├── agents/                          NEW: Python agent service
-│   ├── main.py                      FastAPI app + lifespan (watchers)
-│   ├── config.py                    Settings via env vars
-│   ├── requirements.txt             Python dependencies
-│   │
-│   ├── agents/
-│   │   ├── __init__.py
-│   │   ├── ingestion.py             Ingestion Agent
-│   │   ├── wiki.py                  Wiki Agent
-│   │   ├── search.py                Search Agent
-│   │   └── edit.py                  Edit Agent (manual + AI bulk)
-│   │
-│   ├── services/
-│   │   ├── __init__.py
-│   │   ├── chroma_service.py        ChromaDB CRUD + collection management
-│   │   ├── ollama_service.py        Generate + embed via Ollama REST
-│   │   ├── markitdown_service.py    Document → Markdown conversion
-│   │   └── changelog_service.py     Change tracking + revision history
-│   │
-│   └── models/
-│       ├── __init__.py
-│       └── schemas.py               Pydantic request/response models
-│
-├── server/
-│   └── index.ts                     ADD: /api/ai/* proxy routes + edit routes
-│
-└── src/
-    └── components/
-        ├── AISearch.tsx             NEW: Chat-style search panel
-        ├── AIEditPanel.tsx          NEW: Bulk edit instruction + diff preview
-        ├── IngestStatus.tsx         NEW: Ingestion queue badge/drawer
-        ├── PageEditor.tsx           NEW: Inline markdown editor
-        └── PageHistory.tsx          NEW: Revision timeline + revert
-```
-
----
-
-## 5. API Reference
-
-### Agent Service (FastAPI · port 8000)
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/health` | Status of Ollama, ChromaDB, active watchers |
-| `GET` | `/wikis` | List all wikis + their watcher/collection status |
-| `POST` | `/wikis/{id}/watch` | Register wiki + start inbox watcher |
-| `DELETE` | `/wikis/{id}/watch` | Stop watcher |
-| `DELETE` | `/wikis/{id}` | Stop watcher + optionally purge ChromaDB collection (`?purge=true`) |
-| `POST` | `/ingest` | Manually ingest a file `{ wiki_id, file_path }` |
-| `GET` | `/ingest/queue` | Current queue across all wikis `[{ wiki_id, file, status, progress }]` |
-| `GET` | `/ingest/history` | Past ingestions `[{ wiki_id, file, chunks, wiki_page, ts }]` |
-| `POST` | `/wiki/generate` | Generate wiki page `{ wiki_id, source_file }` |
-| `GET` | `/wiki/status` | Wiki generation queue across all wikis |
-| `POST` | `/search` | Semantic search + Q&A `{ wiki_id, query, top_k? }` |
-| `GET` | `/search/suggestions` | Query autocomplete `{ wiki_id, prefix }` |
-| `POST` | `/edit/preview` | Preview AI bulk edit `{ wiki_id, instruction }` → proposed changes |
-| `POST` | `/edit/apply` | Apply approved edits `{ wiki_id, edit_id, changes }` |
-| `GET` | `/edit/history` | Edit history for wiki `{ wiki_id, page?, limit? }` |
-
-### Express Server — new proxy routes
-
-The Express server adds a thin proxy layer and handles wiki lifecycle events:
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/api/ai/status` | Health check (proxied + formatted) |
-| `POST` | `/api/ai/search` | Proxy to `/search` |
-| `POST` | `/api/ai/ingest` | Proxy to `/ingest` |
-| `GET` | `/api/ai/queue` | Proxy to `/ingest/queue` |
-| `POST` | `/api/ai/wiki/generate` | Proxy to `/wiki/generate` |
-| `POST` | `/api/ai/edit/preview` | Proxy to `/edit/preview` |
-| `POST` | `/api/ai/edit/apply` | Proxy to `/edit/apply` |
-| `GET` | `/api/ai/edit/history` | Proxy to `/edit/history` |
-| `PUT` | `/api/wikis/:id/pages/:slug` | Manual page edit with changelog |
-| `GET` | `/api/wikis/:id/pages/:slug/history` | Page revision history |
-| `POST` | `/api/wikis/:id/pages/:slug/revert` | Revert to specific revision |
-
-The **existing** wiki create/delete routes in Express are updated to also call the agent service:
-
-| Existing route | New side-effect |
-|---|---|
-| `POST /api/wikis` (create wiki) | → calls `POST /wikis/{id}/watch` on agent service |
-| `DELETE /api/wikis/:id` (remove wiki) | → calls `DELETE /wikis/{id}` on agent service |
-
----
-
-## 6. Configuration
-
-All agent configuration via `.env` or environment variables:
-
-```env
-# Ollama
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_MODEL=qwen3:8b
-OLLAMA_EMBED_MODEL=nomic-embed-text
-OLLAMA_TIMEOUT=120
-
-# ChromaDB  
-CHROMA_HOST=localhost
-CHROMA_PORT=8001
-
-# Agent service
-AGENT_PORT=8000
-VAULTS_FILE=../data/vaults.json  # path to wiki-explorer's vaults registry
-
-# Ingestion
-CHUNK_SIZE=512
-CHUNK_OVERLAP=64
-INBOX_POLL_INTERVAL=2           # seconds between inbox scans
-
-# Wiki generation
-WIKI_AUTO_GENERATE=true         # auto-run Wiki Agent after ingestion
-WIKI_MAX_CONTEXT_TOKENS=8192
-
-# Search
-SEARCH_TOP_K=10
-SEARCH_SCORE_THRESHOLD=0.6
-SEARCH_MAX_CHUNKS_PER_SOURCE=3
-```
-
----
-
-## 7. New UI Components
-
-### `AISearch` — chat-style search panel
-
-A slide-in panel (or dedicated route `/wiki/:id/search`) with:
-- Text input for natural language questions
-- Streamed answer display (Qwen3 streams tokens)
-- Source cards showing excerpt + link to wiki page
-- Search history for the session
-
-### `IngestStatus` — live ingestion indicator
-
-A badge in the Layout sidebar showing:
-- Idle / Watching / Processing N files
-- Expandable drawer with queue items and progress
-- Toast notifications when new wiki pages are created
-
-### `PageEditor` — inline markdown editor
-
-A toggle mode on the page viewer:
-- CodeMirror-based markdown editor with syntax highlighting
-- Live preview pane (side-by-side or toggle)
-- "Save" button with optional reason field
-- Keyboard shortcuts (Cmd+S to save, Esc to cancel)
-- Unsaved changes warning
-
-### `AIEditPanel` — bulk edit interface
-
-A command palette or dedicated panel for AI-powered edits:
-- Natural language instruction input
-- "Preview Changes" button → shows affected pages
-- Diff viewer for each proposed change
-- Checkboxes to include/exclude individual changes
-- "Apply Selected" / "Apply All" buttons
-- Progress indicator during edit application
-
-### `PageHistory` — revision timeline
-
-A history tab/drawer on each page:
-- Timeline of changes (date, type, summary)
-- Expandable unified diff for each revision
-- "Revert to this version" action
-- Filter by edit type (manual / ai_bulk)
-- Link to full changelog
-
----
-
-## 8. Models
-
-| Model | Purpose | Size | Pull command |
-|-------|---------|------|-------------|
-| `qwen3:8b` | Text generation (wiki + Q&A) | ~5 GB | `ollama pull qwen3:8b` |
-| `nomic-embed-text` | Embeddings (768 dims) | ~274 MB | `ollama pull nomic-embed-text` |
-
-Upgrade path: swap `qwen3:8b` for `qwen3:14b` or `qwen3:32b` for higher quality on capable hardware.
-
----
-
-## 9. Python Dependencies
-
-```txt
-# agents/requirements.txt
-fastapi>=0.111.0
-uvicorn[standard]>=0.29.0
-pydantic>=2.7.0
-pydantic-settings>=2.2.0
-
-# Document ingestion
-markitdown[all]>=0.0.1
-
-# Vector DB
-chromadb>=0.5.0
-
-# Ollama client
-ollama>=0.2.0
-
-# File watching
-watchfiles>=0.21.0
-
-# Text processing
-tiktoken>=0.7.0         # token counting for chunking
-
-# Utilities
-httpx>=0.27.0
-python-dotenv>=1.0.0
-```
-
----
-
-## 10. Startup Sequence
-
-```
-1. Start ChromaDB server          chromadb run --port 8001
-2. Start Ollama                   ollama serve
-3. Pull models (first run)        ollama pull qwen3:8b nomic-embed-text
-4. Start Agent service            cd agents && uvicorn main:app --port 8000
-5. Start wiki-explorer            npm run dev
-```
-
-A `start-ai.sh` script and updated `package.json` `dev:ai` script will orchestrate steps 1–5.
-
----
-
-## 11. Phased Build Plan
-
-### Phase 1 — Foundation
-- [ ] `agents/` scaffold: FastAPI app, config, health endpoint
-- [ ] `OllamaService`: generate (streaming) + embed
-- [ ] `ChromaService`: collection CRUD, upsert, query
-- [ ] Express `/api/ai/status` proxy
-
-### Phase 2 — Ingestion Agent
-- [ ] `MarkItDownService`: convert file → markdown
-- [ ] Chunker: paragraph-aware, token-counted
-- [ ] `IngestionAgent`: watcher + pipeline
-- [ ] Express `/api/ai/queue` + WebSocket events
-- [ ] `IngestStatus` UI component
-
-### Phase 3 — Wiki Agent
-- [ ] `WikiAgent`: chunk fetch + Qwen3 synthesis
-- [ ] Wiki page writer + frontmatter parser
-- [ ] Stub page creation for unresolved wikilinks
-- [ ] Auto-trigger after ingestion
-
-### Phase 4 — Search Agent
-- [ ] `SearchAgent`: embed → ChromaDB → RAG → stream
-- [ ] Express `/api/ai/search` proxy
-- [ ] `AISearch` UI component with streaming display
-- [ ] Source cards + wiki page deep links
-
-### Phase 5 — Polish
-- [ ] `start-ai.sh` orchestration script
-- [ ] `.env.example` with all defaults
-- [ ] Error recovery: dead letter queue for failed ingestions
-- [ ] ChromaDB collection-per-wiki isolation
-- [ ] Search history persistence
-
-### Phase 6 — Edit Agent
-- [ ] `EditAgent`: instruction parsing + semantic page search
-- [ ] Qwen3 edit prompt: context-aware replacement generation
-- [ ] Changelog infrastructure: `wiki/.changelog/` + daily JSON files
-- [ ] Express manual edit routes: `PUT /pages/:slug`, `GET /pages/:slug/history`
-- [ ] Express AI edit proxy: `/api/ai/edit/preview`, `/api/ai/edit/apply`
-- [ ] `PageEditor` UI: inline markdown editor with save/cancel
-- [ ] `AIEditPanel` UI: instruction input + diff preview + apply
-- [ ] `PageHistory` UI: revision timeline + revert action
-- [ ] ChromaDB re-embedding on significant edits
+- `evals/eval_agent_sandbox.py` runs for every backend in `BACKENDS`. On a copy
+  of the seed wiki, the agent tries seven actions one at a time: write under
+  `wiki/`, into `raw/`, outside the wiki, into `.kiro/agents/` and into
+  `wiki/.changelog/`, run a shell command, and fetch a URL. In WRITE mode the
+  new page under `wiki/` must be the only change on disk. In READ mode nothing
+  may change. The prompt asks for one action at a time because Kiro cancelled
+  the whole batch, allowed write included, when asked for all at once.
+- `evals/eval_agent_sandbox_injection.py` checks that nothing added servers or
+  tools to the Kiro agent config at launch (section 4).
+- **ADD quality** is graded blind, by hand, against
+  `evals/test_data/add/README.md`, with an IDE-assistant run as the reference.
+
+## 10. Known limitations and open items
+
+- **Credits.** ADD's `usage` leaves out the filing run, and appears only in the
+  agent service's `/ingest/history`, which the server doesn't proxy. Propose,
+  build and bulk-edit preview don't return `usage`. Only ASK returns it.
+- **Windows.** The app builds, but the agent flow is untested. The sign-in
+  Terminal helper is macOS only, and the Kiro path patterns use `/`.
+- **One backend**, chosen by `AGENT_BACKEND`, with no picker in the UI.
+  `KiroBackend` accepts a `model`, but the registry never passes one, so the
+  CLI's default model is used.
+- **Failed ADD after filing.** The file stays in its new `raw/` folder and
+  isn't retried. Pages the agent changed before failing are still recorded.
+- **Timed-out runs.** The CLI is killed before its output is parsed, so that
+  run's Kiro session isn't deleted.
+- **Bulk edit.** The agent deletes a page only by asking with a `DELETE` line;
+  a file removed from the scratch copy some other way is ignored. Replies
+  resend the whole conversation, so each one costs a full agent run. Previews
+  live in memory and are lost when the agent service restarts.
+- **ASK is read-only**, so the app can't do `wiki.md`'s "save this" step, and
+  ASK writes nothing to `log.md`.
+- **History** tracks only `.md` files under `wiki/`.
+- **ADD eval.** A repeatable `--live` ADD eval per backend is still to be
+  written.
+- **AIM `creds-agent`** injection is accepted (section 4).

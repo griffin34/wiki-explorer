@@ -28,7 +28,7 @@ cd "$AGENTS_DIR"
 # Check if venv exists, create if not
 if [ ! -d ".venv" ]; then
     echo "Creating Python virtual environment..."
-    python3 -m venv .venv
+    "${PYTHON:-python3}" -m venv .venv
 fi
 
 # Activate venv
@@ -66,15 +66,10 @@ pyinstaller \
     --hidden-import httptools \
     --hidden-import uvloop \
     --hidden-import watchfiles \
-    --hidden-import chromadb \
-    --hidden-import chromadb.config \
-    --hidden-import chromadb.api \
-    --hidden-import chromadb.api.client \
     --hidden-import onnxruntime \
-    --hidden-import tokenizers \
     --hidden-import markitdown \
-    --collect-all chromadb \
     --collect-all markitdown \
+    --collect-all magika \
     --collect-all onnxruntime \
     main.py
 
@@ -86,7 +81,7 @@ rm -rf build dist *.spec
 
 echo ""
 echo "=== Build complete ==="
-echo "Agent executable: $OUTPUT_DIR/wiki-agent"
+echo "Agent executable: $OUTPUT_DIR/wiki-agent (inside the $OUTPUT_DIR folder)"
 echo ""
 echo "To test: $OUTPUT_DIR/wiki-agent/wiki-agent"
 

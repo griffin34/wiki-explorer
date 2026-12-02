@@ -6,6 +6,7 @@ import './index.css'
 import { ThemeProvider } from './ThemeContext'
 import App from './App'
 import { initApiBase, api } from './utils/api'
+import { applyPlatformClasses } from './utils/platform'
 
 // Sync theme to DOM before first paint to avoid flash
 const stored = localStorage.getItem('wiki-theme')
@@ -36,6 +37,9 @@ async function waitForApi(maxAttempts = 30): Promise<boolean> {
   }
   return false
 }
+
+// Leave room for the macOS window buttons (see index.css)
+applyPlatformClasses()
 
 // Initialize API base URL (async for Electron), then render
 initApiBase()

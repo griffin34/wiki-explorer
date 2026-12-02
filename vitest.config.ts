@@ -8,6 +8,7 @@ export default defineConfig({
     environment: 'happy-dom',
     environmentMatchGlobs: [
       ['server/**', 'node'],
+      ['electron/**', 'node'],
     ],
     setupFiles: ['./src/test-setup.ts'],
     coverage: {

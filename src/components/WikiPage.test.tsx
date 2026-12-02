@@ -7,8 +7,10 @@ import WikiPage from './WikiPage'
 vi.mock('../hooks/useWiki', () => ({
   useWikiPage: vi.fn(),
   useWikiSocket: vi.fn(),
+  useDeletedPages: vi.fn(() => ({ pages: [], loading: false, reload: vi.fn() })),
+  restoreDeletedPage: vi.fn(),
 }))
-import { useWikiPage } from '../hooks/useWiki'
+import { useWikiPage, useDeletedPages, restoreDeletedPage } from '../hooks/useWiki'
 
 const makePage = (overrides = {}) => ({
   content: '# Hello\n\nSome **bold** text with a [[About|About Page]] wiki link.',
@@ -65,6 +67,40 @@ describe('WikiPage', () => {
     expect(screen.getByText(/page not found/i)).toBeInTheDocument()
   })
 
+  it('offers to restore a page AI Edit deleted', async () => {
+    const reload = vi.fn()
+    vi.mocked(useWikiPage).mockReturnValue({ page: null, loading: false, error: '404 Not Found', reload })
+    vi.mocked(useDeletedPages).mockReturnValue({
+      pages: [{
+        page: 'people/marcus.md', slug: 'people/marcus', deleted_at: '2026-11-02T10:00:00Z',
+        entry_id: 'ai_bulk_1', instruction: 'identify duplicates → Make the changes you suggested.',
+      }],
+      loading: false,
+      reload: vi.fn(),
+    })
+    vi.mocked(restoreDeletedPage).mockResolvedValue('people/marcus')
+    try {
+      renderWithRouter(<WikiPage />, { route: '/wiki/w1/page/people/marcus', path: '/wiki/:wikiId/page/*' })
+      expect(screen.getByText(/This page was deleted/)).toBeInTheDocument()
+      expect(screen.queryByText(/page not found/i)).not.toBeInTheDocument()
+      expect(screen.getByText(/identify duplicates/)).toBeInTheDocument()
+      // Asked only because the page is missing
+      expect(vi.mocked(useDeletedPages).mock.lastCall?.[2]).toBe(true)
+
+      await userEvent.click(screen.getByRole('button', { name: /Restore page/ }))
+      await waitFor(() => expect(restoreDeletedPage).toHaveBeenCalledWith('w1', 'people/marcus'))
+      expect(reload).toHaveBeenCalled()
+    } finally {
+      vi.mocked(useDeletedPages).mockReturnValue({ pages: [], loading: false, reload: vi.fn() })
+    }
+  })
+
+  it('does not look for deleted pages while the page loads or exists', () => {
+    vi.mocked(useWikiPage).mockReturnValue({ page: makePage(), loading: false, error: null })
+    renderWithRouter(<WikiPage />, { route: '/wiki/w1/page/about', path: '/wiki/:wikiId/page/*' })
+    expect(vi.mocked(useDeletedPages).mock.lastCall?.[2]).toBe(false)
+  })
+
   it('renders the page title and type badge', async () => {
     vi.mocked(useWikiPage).mockReturnValue({ page: makePage(), loading: false, error: null })
     renderWithRouter(<WikiPage />, {
@@ -94,6 +130,18 @@ describe('WikiPage', () => {
     })
     await waitFor(() => expect(screen.getByText('2026-05-01')).toBeInTheDocument())
     expect(screen.getByText(/2 source/)).toBeInTheDocument()
+  })
+
+  it('counts sources written as a list of raw/ paths (the template format)', async () => {
+    const sources = ['raw/emails/2026-10-20-offsite.eml', 'raw/notes/2026-10-21-status.md', 'raw/pdfs/q3.pdf']
+    vi.mocked(useWikiPage).mockReturnValue({
+      page: makePage({ frontmatter: { title: 'Dana', type: 'person', tags: [], updated: '2026-10-21', sources } }),
+      loading: false,
+      error: null,
+    })
+    renderWithRouter(<WikiPage />, { route: '/wiki/w1/page/people/dana', path: '/wiki/:wikiId/page/*' })
+    const badge = await screen.findByText(/3 sources/)
+    expect(badge.closest('span')).toHaveAttribute('title', sources.join('\n'))
   })
 
   it('renders markdown content', async () => {

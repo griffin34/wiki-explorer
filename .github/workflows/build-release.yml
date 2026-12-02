@@ -27,9 +27,6 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'agents/requirements.txt'
 
-      - name: Install Homebrew dependencies
-        run: |
-          brew install ollama
 
       - name: Install npm dependencies
         run: npm install

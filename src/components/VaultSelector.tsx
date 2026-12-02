@@ -351,8 +351,13 @@ function WikiCard({ vault, onOpen, onRemove }: { vault: WikiConfig; onOpen: () =
       const res = await fetch(api(`/api/wikis/${vault.id}/raw/upload`), { method: 'POST', body: form })
       if (!res.ok) throw new Error(`Server error: ${res.status}`)
       const data = (await res.json()) as { uploaded: Array<{ name: string }> }
-      setUploadMsg({ type: 'success', text: `Added ${data.uploaded.length} file${data.uploaded.length > 1 ? 's' : ''}` })
-      setTimeout(() => setUploadMsg(null), 3000)
+      // No wiki is open on the main page, so the AI hasn't started on these yet
+      const n = data.uploaded.length
+      setUploadMsg({
+        type: 'success',
+        text: `Added ${n} file${n === 1 ? '' : 's'}. ${n === 1 ? "It'll" : "They'll"} be processed when you open this wiki.`,
+      })
+      setTimeout(() => setUploadMsg(null), 6000)
     } catch (e) {
       setUploadMsg({ type: 'error', text: String(e) })
       setTimeout(() => setUploadMsg(null), 5000)
@@ -528,7 +533,7 @@ export default function WikiSelector() {
     <div className="min-h-screen bg-[var(--bg-base)] flex flex-col">
       {/* Header */}
       <header className="wiki-header border-b border-[var(--border)]">
-        <div className="max-w-5xl mx-auto px-8 py-5 flex items-center gap-3">
+        <div className="titlebar-clear max-w-5xl mx-auto px-8 py-5 flex items-center gap-3">
           <div className="w-8 h-8 rounded-lg bg-[var(--accent-faint)] flex items-center justify-center">
             <BookOpen size={16} className="text-[var(--accent)]" />
           </div>

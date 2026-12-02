@@ -12,6 +12,7 @@ import {
   Plus,
 } from 'lucide-react'
 import { WIKI_DEFAULT_COLORS } from '../types'
+import { api } from '../utils/api'
 
 interface ProposedFolder {
   name: string
@@ -72,7 +73,7 @@ export default function CreateWikiWizard({ parentPath, onClose, onCreated }: Cre
     setProposing(true)
 
     try {
-      const res = await fetch('http://localhost:8000/wiki/propose-structure', {
+      const res = await fetch(api('/api/ai/wiki/propose-structure'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -84,7 +85,7 @@ export default function CreateWikiWizard({ parentPath, onClose, onCreated }: Cre
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}))
-        throw new Error(data.detail || `Server error: ${res.status}`)
+        throw new Error(data.error || data.detail || `Server error: ${res.status}`)
       }
 
       const data = await res.json()
@@ -92,7 +93,7 @@ export default function CreateWikiWizard({ parentPath, onClose, onCreated }: Cre
       setFolders(data.folders)
       setStep('structure')
     } catch (e) {
-      setError(String(e))
+      setError(e instanceof Error ? e.message : String(e))
     } finally {
       setProposing(false)
     }
@@ -105,7 +106,7 @@ export default function CreateWikiWizard({ parentPath, onClose, onCreated }: Cre
     setStep('creating')
 
     try {
-      const res = await fetch('http://localhost:8000/wiki/setup', {
+      const res = await fetch(api('/api/ai/wiki/setup'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -115,12 +116,14 @@ export default function CreateWikiWizard({ parentPath, onClose, onCreated }: Cre
           source_types: filterEmpty(sourceTypes),
           folders: folders,
           color: color,
+          // The proposal's summary, so the build step sees what was approved
+          summary,
         }),
       })
 
       if (!res.ok) {
         const data = await res.json().catch(() => ({}))
-        throw new Error(data.detail || `Server error: ${res.status}`)
+        throw new Error(data.error || data.detail || `Server error: ${res.status}`)
       }
 
       const data = await res.json()
@@ -130,7 +133,7 @@ export default function CreateWikiWizard({ parentPath, onClose, onCreated }: Cre
       setStep('complete')
       onCreated(data.wiki_id)
     } catch (e) {
-      setError(String(e))
+      setError(e instanceof Error ? e.message : String(e))
       setStep('structure') // Go back to structure step on error
     } finally {
       setCreating(false)

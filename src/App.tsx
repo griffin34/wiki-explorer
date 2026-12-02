@@ -4,8 +4,10 @@ import Layout from './components/Layout'
 import WikiPage from './components/WikiPage'
 import GraphView from './components/GraphView'
 import LogView from './components/LogView'
-import AISearch from './components/AISearch'
+import AskView from './components/AskView'
+import DeletedPagesView from './components/DeletedPagesView'
 import AIToast from './components/AIToast'
+import ReadinessGate from './components/ReadinessGate'
 
 function WikiIndexRedirect() {
   const { wikiId } = useParams<{ wikiId: string }>()
@@ -14,21 +16,26 @@ function WikiIndexRedirect() {
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <AIToast />
-      <Routes>
-        {/* Front page — wiki selector */}
-        <Route path="/" element={<WikiSelector />} />
+    // Nothing renders (and nothing calls the backend) until the AI services
+    // are fully available. See ReadinessGate.
+    <ReadinessGate>
+      <BrowserRouter>
+        <AIToast />
+        <Routes>
+          {/* Front page — wiki selector */}
+          <Route path="/" element={<WikiSelector />} />
 
-        {/* Wiki-scoped routes */}
-        <Route path="/wiki/:wikiId" element={<Layout />}>
-          <Route index element={<WikiIndexRedirect />} />
-          <Route path="page/*" element={<WikiPage />} />
-          <Route path="graph" element={<GraphView />} />
-          <Route path="log" element={<LogView />} />
-          <Route path="search" element={<AISearch />} />
-        </Route>
-      </Routes>
-    </BrowserRouter>
+          {/* Wiki-scoped routes */}
+          <Route path="/wiki/:wikiId" element={<Layout />}>
+            <Route index element={<WikiIndexRedirect />} />
+            <Route path="page/*" element={<WikiPage />} />
+            <Route path="graph" element={<GraphView />} />
+            <Route path="log" element={<LogView />} />
+            <Route path="ask" element={<AskView />} />
+            <Route path="deleted" element={<DeletedPagesView />} />
+          </Route>
+        </Routes>
+      </BrowserRouter>
+    </ReadinessGate>
   )
 }

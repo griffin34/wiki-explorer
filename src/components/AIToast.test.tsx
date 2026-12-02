@@ -27,38 +27,42 @@ describe('AIToast', () => {
     expect(container).toBeEmptyDOMElement()
   })
 
-  it('shows a fallback toast when the active provider falls back to Ollama', async () => {
+  it('shows a processing toast, then where ADD filed the source', async () => {
     renderToast()
-
-    dispatchWsEvent({ event: 'ai:fallback', data: { provider: 'anthropic' } })
-
-    expect(await screen.findByText('Switched to Ollama')).toBeInTheDocument()
-    expect(
-      screen.getByText(/claude \(anthropic\) was unavailable — fell back to ollama/i)
-    ).toBeInTheDocument()
-  })
-
-  it('shows a distinct fallback toast per provider', async () => {
-    renderToast()
-
-    dispatchWsEvent({ event: 'ai:fallback', data: { provider: 'openai' } })
-
-    await waitFor(() => {
-      expect(screen.getByText(/openai was unavailable/i)).toBeInTheDocument()
+    dispatchWsEvent({ event: 'ai:ingest:start', data: { wikiId: 'w1', file: '/w/raw/inbox/offsite.eml' } })
+    expect(await screen.findByText('Processing file...')).toBeInTheDocument()
+    dispatchWsEvent({
+      event: 'ai:ingest:done',
+      data: {
+        wikiId: 'w1',
+        file: '/w/raw/inbox/offsite.eml',
+        filedAs: 'raw/emails/2026-10-20-offsite.eml',
+        pages: ['summaries/offsite.md', 'people/dana.md'],
+        wikiPage: 'summaries/offsite',
+      },
     })
+    expect(await screen.findByText('Added to the wiki')).toBeInTheDocument()
+    expect(screen.getByText(/filed as raw\/emails\/2026-10-20-offsite\.eml · 2 pages updated/i)).toBeInTheDocument()
   })
 
-  it('dismisses a fallback toast when its close button is clicked', async () => {
+  it('shows the error when ADD fails', async () => {
     renderToast()
-    dispatchWsEvent({ event: 'ai:fallback', data: { provider: 'anthropic' } })
-    const toastText = await screen.findByText('Switched to Ollama')
+    dispatchWsEvent({ event: 'ai:ingest:start', data: { wikiId: 'w1', file: '/w/raw/inbox/a.pdf' } })
+    await screen.findByText('Processing file...')
+    dispatchWsEvent({ event: 'ai:ingest:error', data: { wikiId: 'w1', file: '/w/raw/inbox/a.pdf', error: 'Kiro CLI: not signed in' } })
+    expect(await screen.findByText('Processing failed')).toBeInTheDocument()
+    expect(screen.getByText('Kiro CLI: not signed in')).toBeInTheDocument()
+  })
+
+  it('dismisses a toast when its close button is clicked', async () => {
+    renderToast()
+    dispatchWsEvent({ event: 'ai:wiki:created', data: { wikiId: 'w1', page: 'summaries/a', title: 'A summary' } })
+    const toastText = await screen.findByText('Wiki page created!')
     const toastEl = toastText.closest('div[class*="animate-slide-in"]') as HTMLElement
-    const dismissButton = toastEl.querySelector('button') as HTMLButtonElement
-
-    dismissButton.click()
-
+    const buttons = toastEl.querySelectorAll('button')
+    ;(buttons[buttons.length - 1] as HTMLButtonElement).click()
     await waitFor(() => {
-      expect(screen.queryByText('Switched to Ollama')).not.toBeInTheDocument()
+      expect(screen.queryByText('Wiki page created!')).not.toBeInTheDocument()
     })
   })
 })

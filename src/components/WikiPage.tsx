@@ -4,13 +4,14 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import rehypeRaw from 'rehype-raw'
-import { Link2, ArrowLeft, FileText, Tag, Calendar, BookOpen, Loader2, AlertCircle, Edit3, History, Eye } from 'lucide-react'
-import { useWikiPage } from '../hooks/useWiki'
+import { Link2, ArrowLeft, FileText, Tag, Calendar, BookOpen, Loader2, AlertCircle, Edit3, History, Eye, Trash2 } from 'lucide-react'
+import { useDeletedPages, useWikiPage } from '../hooks/useWiki'
+import { RestorePageButton } from './DeletedPagesView'
 import { useTheme } from '../ThemeContext'
 import PageEditor from './PageEditor'
 import PageHistory from './PageHistory'
 import type { Components } from 'react-markdown'
-import { PAGE_TYPE_COLORS } from '../types'
+import { typeColor } from '../types'
 
 type PageTab = 'view' | 'edit' | 'history'
 
@@ -23,8 +24,19 @@ function processWikiLinks(content: string, wikiId: string): string {
   })
 }
 
+/** Frontmatter `sources`: the template writes a list of raw/ paths; older pages a count. */
+function sourceList(value: unknown): { count: number; paths: string[] } {
+  if (Array.isArray(value)) {
+    const paths = value.filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+    return { count: paths.length, paths }
+  }
+  if (typeof value === 'string' && value.trim()) return { count: 1, paths: [value.trim()] }
+  const n = Number(value)
+  return { count: Number.isFinite(n) && n > 0 ? n : 0, paths: [] }
+}
+
 function FrontmatterBadge({ type }: { type: string }) {
-  const color = PAGE_TYPE_COLORS[type] || PAGE_TYPE_COLORS.page
+  const color = typeColor(type)
   return (
     <span
       className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium"
@@ -63,13 +75,17 @@ export default function WikiPage() {
   }, [theme])
 
   const { page, loading, error, reload } = useWikiPage(wikiId, pageId)
+  // Only asked when the page is missing: was it deleted by AI Edit? (AI Edit
+  // never deletes the index.)
+  const missing = !loading && (Boolean(error) || !page) && pageId !== 'index'
+  const { pages: deletedPages, loading: deletedLoading } = useDeletedPages(wikiId, pageId, missing)
 
   // Reset to view tab when page changes
   useEffect(() => {
     setActiveTab('view')
   }, [pageId])
 
-  if (loading) {
+  if (loading || (missing && deletedLoading)) {
     return (
       <div className="flex items-center justify-center h-64">
         <Loader2 className="animate-spin text-[var(--accent)]" size={24} />
@@ -89,6 +105,31 @@ export default function WikiPage() {
       )
     }
 
+    const deleted = deletedPages.find((d) => d.slug === pageId)
+    if (deleted) {
+      return (
+        <div className="max-w-3xl mx-auto px-8 py-12">
+          <div className="flex items-center gap-3 text-[var(--text-primary)] mb-4">
+            <Trash2 size={20} className="text-[var(--text-muted)]" />
+            <span className="font-medium">This page was deleted: {pageId}</span>
+          </div>
+          <p className="text-[var(--text-muted)] text-sm mb-4">
+            AI Edit deleted it on {new Date(deleted.deleted_at).toLocaleDateString()}
+            {deleted.instruction ? ` ("${deleted.instruction}")` : ''}. You can bring it back as it was.
+          </p>
+          <div className="flex items-center gap-4">
+            <RestorePageButton wikiId={wikiId} slug={deleted.slug} onRestored={reload} />
+            <button
+              onClick={() => navigate(-1)}
+              className="flex items-center gap-2 text-sm text-[var(--accent)] hover:underline"
+            >
+              <ArrowLeft size={14} />
+              Go back
+            </button>
+          </div>
+        </div>
+      )
+    }
     return (
       <div className="max-w-3xl mx-auto px-8 py-12">
         <div className="flex items-center gap-3 text-[var(--error)] mb-4">
@@ -120,7 +161,7 @@ export default function WikiPage() {
     ? rawTags.split(',').map((t) => t.trim()).filter(Boolean)
     : []
   const updated = fm.updated as string
-  const sources = fm.sources as number
+  const { count: sources, paths: sourcePaths } = sourceList(fm.sources)
 
   const processedContent = processWikiLinks(page.content, wikiId)
 
@@ -171,7 +212,10 @@ export default function WikiPage() {
             <div className="flex items-center gap-2 mb-3">
               <FrontmatterBadge type={type} />
               {sources > 0 && (
-                <span className="flex items-center gap-1 text-xs text-[var(--text-muted)]">
+                <span
+                  className="flex items-center gap-1 text-xs text-[var(--text-muted)]"
+                  title={sourcePaths.length ? sourcePaths.join('\n') : undefined}
+                >
                   <BookOpen size={11} />
                   {sources} source{sources !== 1 ? 's' : ''}
                 </span>

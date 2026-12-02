@@ -9,6 +9,8 @@ interface IngestItem {
   file: string
   status: 'processing' | 'done' | 'error'
   wikiPage?: string
+  /** Where ADD filed the source, e.g. raw/emails/2026-10-20-offsite.eml */
+  filedAs?: string
   error?: string
   ts: number
 }
@@ -22,6 +24,8 @@ export default function IngestStatus({ wikiId }: Props) {
   const [items, setItems] = useState<IngestItem[]>([])
   const [newPageToast, setNewPageToast] = useState<{ title: string; page: string } | null>(null)
   const [aiStatus, setAiStatus] = useState<'checking' | 'online' | 'offline'>('checking')
+  /** Why the AI isn't available, from the agent service (e.g. "Run kiro-cli login") */
+  const [offlineReason, setOfflineReason] = useState('')
   const [recentCount, setRecentCount] = useState(0)
 
   // Check AI service health periodically
@@ -29,14 +33,17 @@ export default function IngestStatus({ wikiId }: Props) {
     async function checkHealth() {
       try {
         const res = await fetch(api('/api/ai/status'))
-        if (res.ok) {
-          const data = await res.json()
-          setAiStatus(data.status === 'ok' || data.status === 'degraded' ? 'online' : 'offline')
+        const data = (await res.json().catch(() => ({}))) as { ready?: boolean; detail?: string }
+        if (res.ok && data.ready === true) {
+          setAiStatus('online')
+          setOfflineReason('')
         } else {
           setAiStatus('offline')
+          setOfflineReason(data.detail || 'The AI agent service is not running.')
         }
       } catch {
         setAiStatus('offline')
+        setOfflineReason('The AI agent service is not running.')
       }
     }
     checkHealth()
@@ -61,7 +68,7 @@ export default function IngestStatus({ wikiId }: Props) {
         setItems((prev) =>
           prev.map((i) =>
             i.file === e.data.file
-              ? { ...i, status: 'done', wikiPage: e.data.wikiPage, ts: Date.now() }
+              ? { ...i, status: 'done', wikiPage: e.data.wikiPage ?? undefined, filedAs: e.data.filedAs, ts: Date.now() }
               : i
           )
         )
@@ -126,17 +133,17 @@ export default function IngestStatus({ wikiId }: Props) {
             <Zap size={12} className="text-[var(--success,#a6e3a1)]" />
           </div>
         ) : (
-          <div className="flex items-center gap-1" title="AI service offline - run ./start-ai.sh">
+          <div className="flex items-center gap-1" title={offlineReason}>
             <span className="text-[10px] text-[var(--text-muted)]">offline</span>
             <ZapOff size={12} className="text-[var(--text-muted)]" />
           </div>
         )}
       </div>
 
-      {/* Offline hint */}
+      {/* Offline hint: new inbox files wait until the agent is available */}
       {aiStatus === 'offline' && !items.length && (
         <div className="mx-2 px-2.5 py-1.5 rounded bg-[var(--bg-elevated)] text-[10px] text-[var(--text-muted)]">
-          Start AI with <code className="bg-[var(--bg-base)] px-1 rounded">./start-ai.sh</code>
+          {offlineReason} New files wait in the inbox until then.
         </div>
       )}
 
@@ -182,6 +189,11 @@ export default function IngestStatus({ wikiId }: Props) {
               </span>
               {item.status === 'processing' && (
                 <span className="text-[var(--warning,#f9e2af)] opacity-80">Processing…</span>
+              )}
+              {item.status === 'done' && item.filedAs && (
+                <span className="block truncate text-[var(--text-muted)]" title={item.filedAs}>
+                  Filed as {item.filedAs.replace(/^raw\//, '')}
+                </span>
               )}
               {item.status === 'done' && item.wikiPage && (
                 <button

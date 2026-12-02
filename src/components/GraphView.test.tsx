@@ -80,6 +80,23 @@ describe('GraphView', () => {
     expect(overviewCheckbox).toBeChecked()
   })
 
+  it('lists the free-form types the wiki uses, such as person and project', async () => {
+    const graph = {
+      nodes: [
+        { id: 'people/dana', title: 'Dana', type: 'person', tags: [], linkCount: 1, wordCount: 10 },
+        { id: 'projects/q3', title: 'Q3', type: 'project', tags: [], linkCount: 1, wordCount: 10 },
+      ],
+      links: [{ source: 'people/dana', target: 'projects/q3' }],
+    }
+    vi.mocked(useGraphData).mockReturnValue({ graph, loading: false })
+    renderWithRouter(<GraphView />, { route: '/wiki/w1/graph', path: '/wiki/:wikiId/graph' })
+    await waitFor(() => screen.getByText('Filter'))
+    await userEvent.click(screen.getByText('Filter'))
+    expect(screen.getByRole('checkbox', { name: /person/i })).toBeChecked()
+    expect(screen.getByRole('checkbox', { name: /project/i })).toBeChecked()
+    expect(screen.queryByRole('checkbox', { name: /overview/i })).not.toBeInTheDocument()
+  })
+
   it('calls zoom in/out/reset without throwing', async () => {
     vi.mocked(useGraphData).mockReturnValue({ graph: mockGraph, loading: false })
     renderWithRouter(<GraphView />, { route: '/wiki/w1/graph', path: '/wiki/:wikiId/graph' })

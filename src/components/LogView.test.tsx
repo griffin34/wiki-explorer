@@ -44,6 +44,23 @@ describe('LogView', () => {
     expect(screen.getByText('init')).toBeInTheDocument()
   })
 
+  it('shows the wiki template\'s operations (add, ask, tidy) with their own colors', async () => {
+    vi.mocked(useLog).mockReturnValue({
+      entries: [
+        { header: '[2026-10-20] add | Offsite email', body: 'Created [[summaries/offsite]].' },
+        { header: '[2026-10-21] ask | Who leads Platform?', body: '' },
+        { header: '[2026-10-22] tidy | Health check', body: '' },
+      ],
+      loading: false,
+    })
+    renderWithRouter(<LogView />, { route: '/wiki/w1/log', path: '/wiki/:wikiId/log' })
+    const add = await screen.findByText('add')
+    expect(add).toHaveStyle({ color: '#a6e3a1' })
+    expect(screen.getByText('ask')).toBeInTheDocument()
+    expect(screen.getByText('tidy')).toBeInTheDocument()
+    expect(screen.getByText('Offsite email')).toBeInTheDocument()
+  })
+
   it('renders entry titles and dates', async () => {
     vi.mocked(useLog).mockReturnValue({ entries: sampleEntries, loading: false })
     renderWithRouter(<LogView />, { route: '/wiki/w1/log', path: '/wiki/:wikiId/log' })

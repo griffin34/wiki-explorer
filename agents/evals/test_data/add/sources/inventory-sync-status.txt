@@ -1,0 +1,14 @@
+Inventory Sync weekly status - 2026-10-27
+Attendees: Marcus Lee, Aisha Khan, Tom Becker, Priya Shah
+
+Decisions
+- We will consume events through Kafka rather than polling the Order Events Service API.
+- Launch date moves to February 1, 2027 because of the event delivery SLA gap.
+
+Updates
+- The Order Events Service team agreed to a 99.9% delivery SLA starting in December.
+- Aisha finished the first version of the validation rules and passed her first on-call shadow shift.
+- Tom Becker (SRE) will own the alerting and runbooks for the pipeline.
+
+Notes
+- Marcus mentioned that Dana Ortiz, Director of Supply Chain, asked for a demo before launch.

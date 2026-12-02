@@ -1,12 +1,11 @@
 import { useState, useCallback, useEffect } from 'react'
 import { Outlet, useParams, useNavigate } from 'react-router-dom'
 import { PanelLeftClose, PanelLeftOpen, ChevronLeft, Moon, Wand2 } from 'lucide-react'
-import { Settings } from 'lucide-react'
 import SirenIcon from './SirenIcon'
 import Sidebar from './Sidebar'
 import AIEditPanel from './AIEditPanel'
-import AISettingsPanel from './AISettingsPanel'
 import { usePageList, useWikis, useWikiSocket } from '../hooks/useWiki'
+import { useOpenWiki } from '../hooks/useOpenWiki'
 import { useTheme } from '../ThemeContext'
 import type { WsEvent } from '../types'
 
@@ -18,8 +17,10 @@ export default function Layout() {
   const [isResizing, setIsResizing] = useState(false)
   const [refreshToken, setRefreshToken] = useState(0)
   const [aiEditPanelOpen, setAiEditPanelOpen] = useState(false)
-  const [aiSettingsPanelOpen, setAiSettingsPanelOpen] = useState(false)
   const { theme, toggleTheme } = useTheme()
+
+  // Only the wiki on screen gets AI work (its inbox is watched and processed)
+  useOpenWiki(wikiId)
 
   const { pages, reload: reloadPages } = usePageList(wikiId)
   const { wikis } = useWikis()
@@ -80,7 +81,7 @@ export default function Layout() {
         {sidebarOpen && (
           <div
             onMouseDown={startResizing}
-            className={`absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-[var(--accent)] transition-colors ${isResizing ? 'bg-[var(--accent)]' : 'bg-transparent'}`}
+            className={`no-drag absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-[var(--accent)] transition-colors ${isResizing ? 'bg-[var(--accent)]' : 'bg-transparent'}`}
           />
         )}
       </aside>
@@ -88,7 +89,12 @@ export default function Layout() {
       {/* Main */}
       <main className="flex flex-col flex-1 min-w-0 overflow-hidden">
         {/* Top bar */}
-        <div className="wiki-topbar flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] flex-shrink-0">
+        <div
+          className="wiki-topbar flex items-center gap-2 px-4 py-2 border-b border-[var(--border)] flex-shrink-0"
+          // With the sidebar hidden, the bar starts at the window's edge, under
+          // the macOS window buttons (--traffic-lights-width is 0 elsewhere)
+          style={sidebarOpen ? undefined : { paddingLeft: 'calc(1rem + var(--traffic-lights-width))' }}
+        >
           <button
             onClick={() => setSidebarOpen((v) => !v)}
             className="p-1.5 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
@@ -129,14 +135,6 @@ export default function Layout() {
           </button>
 
           <button
-            onClick={() => setAiSettingsPanelOpen(true)}
-            className="p-1.5 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
-            title="AI Provider Settings"
-          >
-            <Settings size={15} />
-          </button>
-
-          <button
             onClick={toggleTheme}
             className="p-1.5 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
             title={theme === 'brand' ? 'Switch to dark theme' : 'Switch to brand theme'}
@@ -160,8 +158,6 @@ export default function Layout() {
           reloadPages()
         }}
       />
-
-      <AISettingsPanel isOpen={aiSettingsPanelOpen} onClose={() => setAiSettingsPanelOpen(false)} />
     </div>
   )
 }

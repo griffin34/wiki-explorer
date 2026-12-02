@@ -281,6 +281,23 @@
       }
     }
     
+    /* Download progress (shown while AI models are being fetched) */
+    #progress {
+      width: 220px;
+      height: 6px;
+      margin-top: 10px;
+      background: #313244;
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    #progress[hidden] { display: none; }
+    #bar {
+      height: 100%;
+      width: 0%;
+      background: #89b4fa;
+      border-radius: 3px;
+      transition: width 0.3s ease;
+    }
     /* Status message */
     #status {
       color: #6c7086;
@@ -317,7 +334,8 @@
       </div>
     </div>
     
-    <div id="status"></div>
+    <div id="progress" role="progressbar" aria-label="Model download progress" hidden><div id="bar"></div></div>
+    <div id="status" aria-live="polite"></div>
   </div>
   
   <script>
