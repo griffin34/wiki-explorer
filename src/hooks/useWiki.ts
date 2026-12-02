@@ -8,6 +8,7 @@ import type {
   RawFile,
   LogEntry,
   WsEvent,
+  DeletedPage,
 } from '../types'
 import { api, wsUrl } from '../utils/api'
 
@@ -241,6 +242,50 @@ export function useLog(wikiId: string) {
 
   useEffect(() => { load() }, [load])
   return { entries, loading, reload: load }
+}
+
+// ─── Deleted pages ────────────────────────────────────────────────────────────
+
+/** Pages AI Edit deleted that can be restored. Reloads when `refreshKey`
+ * changes, e.g. pass the page list so it follows file changes. Fetches
+ * nothing while `enabled` is false. */
+export function useDeletedPages(wikiId: string, refreshKey?: unknown, enabled = true) {
+  const [pages, setPages] = useState<DeletedPage[]>([])
+  const [loading, setLoading] = useState(false)
+  // False until the first load since `enabled` turned on, so callers don't
+  // render "no deleted pages" before the list has been fetched.
+  const [fetched, setFetched] = useState(false)
+
+  const load = useCallback(async () => {
+    try {
+      setLoading(true)
+      const data = await fetchJSON<{ pages: DeletedPage[] }>(`${wikiBase(wikiId)}/deleted-pages`)
+      setPages(Array.isArray(data?.pages) ? data.pages : [])
+    } catch {
+      setPages([])
+    } finally {
+      setLoading(false)
+      setFetched(true)
+    }
+  }, [wikiId])
+
+  useEffect(() => {
+    if (enabled) {
+      load()
+    } else {
+      setPages([])
+      setFetched(false)
+    }
+  }, [load, refreshKey, enabled])
+  return { pages, loading: enabled && (loading || !fetched), reload: load }
+}
+
+/** Recreate a deleted page from its history. Returns the restored page's slug. */
+export async function restoreDeletedPage(wikiId: string, slug: string): Promise<string> {
+  const res = await fetch(api(`${wikiBase(wikiId)}/pages/${encodeURIComponent(slug)}/restore`), { method: 'POST' })
+  const data = (await res.json().catch(() => ({}))) as { slug?: string; error?: string }
+  if (!res.ok) throw new Error(data.error || `Restore failed (${res.status})`)
+  return data.slug ?? slug
 }
 
 // ─── WebSocket live updates ───────────────────────────────────────────────────

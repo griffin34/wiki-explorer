@@ -42,7 +42,8 @@ account. Set it up before you first open the app:
    kiro-cli login
    ```
 
-If you skip this, the app helps you on first launch (see [First Run](#first-run)).
+If you skip this, the desktop app can install Kiro CLI for you and helps you sign
+in on first launch (see [First Run](#first-run)).
 There are no AI models to download. AI work runs on your Kiro account and counts
 toward that account's usage.
 
@@ -172,10 +173,29 @@ installed and signed in, so nothing runs half set up.
 
 **If Kiro CLI isn't installed**, you see **Wiki Explorer needs Kiro CLI**:
 
-- **Open download page** opens [kiro.dev/cli](https://kiro.dev/cli). Install
-  Kiro CLI, then click **Retry**.
-- **Retry** checks again.
+- **Install Kiro CLI** downloads the latest Kiro CLI from Kiro and installs it
+  for you. The splash screen shows the download's progress (about 270 MB on a
+  Mac, 140 MB on Linux, 360 MB on Windows). Then the app continues with signing
+  in.
+- **Retry** checks again, for example after you installed it yourself.
+- **Open download page** opens [kiro.dev/cli](https://kiro.dev/cli).
 - **Quit** closes the app.
+
+What **Install Kiro CLI** does is what Kiro's own install command does:
+
+- It checks the download against the checksum Kiro publishes for it, and on a
+  Mac also checks that the program is signed by Kiro. If either check fails,
+  nothing is installed.
+- **macOS and Linux:** Kiro CLI goes in `~/.local/bin`, with no administrator
+  password. If that folder isn't on your PATH, Kiro's installer adds it in your
+  shell's startup file (for example `~/.zshrc`), after saving a backup, so
+  `kiro-cli` also works in Terminal.
+- **Windows:** the Kiro CLI installer runs with a progress bar and may ask you
+  to approve it. This hasn't been tested on Windows yet.
+- Kiro CLI keeps itself up to date afterwards.
+
+If the install fails, the app says why. Click **OK**, then try again or install
+it yourself.
 
 **If Kiro CLI isn't signed in**, you see **Sign in to Kiro CLI**:
 
@@ -204,10 +224,14 @@ The app runs two services in the background:
 | Service | Port | Purpose |
 |---------|------|---------|
 | Local server | 3001, or the next free port | Shows the app and reads and writes your wiki files |
-| AI agent service | 8000 | Runs Kiro CLI for AI jobs and watches the open wiki's inbox |
+| AI agent service | 8000, or the next free port | Runs Kiro CLI for AI jobs and watches the open wiki's inbox |
 
-Both accept connections only from this computer. The app stops them when you
-quit.
+If another program already uses a port, the app takes the next free one and
+leaves that program alone. Both services accept connections only from this
+computer. The app stops them when you quit.
+
+Only one copy of the app runs at a time. Opening it again brings the running
+copy to the front.
 
 ### AI Status
 
@@ -334,6 +358,7 @@ wait in its inbox until you open that wiki.
 | **Ask** | Ask the AI a question about the wiki |
 | **Graph view** | Map of the pages and the links between them |
 | **Activity log** | The wiki's record of what the AI has done |
+| **Deleted pages** | Pages AI Edit deleted, which you can restore. Shown only when there are some. |
 | Page list | Pages grouped by folder. Click a folder name to collapse it. |
 | **Inbox** | Files waiting in `raw/inbox/` |
 | **Add Source** | Upload files or paste text |
@@ -530,11 +555,28 @@ the changes before anything is saved.
    few minutes.
 4. Review the results. The AI's own note about what it did appears above the
    list. Each changed page has a card with the number of changes and a **Diff**
-   button. All pages start selected. Click a page's checkbox to leave it out.
+   button. A page the AI wants to delete has a red **Delete page** card; click
+   **Page** to see the text that would be removed. All pages start selected.
+   Click a page's checkbox to leave it out.
 5. Click **Apply Selected** or **Apply All**. **Cancel** discards the preview.
 
-If the AI changed nothing, you see **No pages changed** with its reply, which
-usually says why.
+If the AI changed nothing, you see **No pages changed** with its reply. That
+happens when it only reports what it found, for example after "identify
+duplicates", or when it explains why it made no change. To act on the reply:
+
+- Click **Make these changes** to have the AI make the changes it suggested.
+- Or type your own answer in the reply box, for example "Merge 1 and 3, leave
+  2", and click **Send**.
+
+The AI then works on a fresh copy of the wiki with your earlier instruction and
+its reply in mind, and you review the changes as usual. Each reply is another AI
+run, so it takes as long as the first. Typing a new instruction at the top and
+clicking **Preview** starts over.
+
+The AI can't delete files itself. When a page should go, for example a
+duplicate it merged into another page, it asks the app to delete it, and the
+page is deleted only if you apply that card. It can't delete the wiki's
+`index.md` or `log.md`. See [Deleted Pages](#deleted-pages) to bring one back.
 
 If a page changed after the preview, by you or by the AI adding a source, Apply
 skips it rather than overwrite it. The message lists the skipped pages. Click
@@ -588,6 +630,19 @@ can't be restored and have no **Restore** button either.
 History covers changes made through the app. Edits made in an IDE or another
 editor don't appear. The history is stored in the wiki's `wiki/.changelog/`
 folder, one file per day, and the History tab shows the 50 most recent changes.
+
+### Deleted Pages
+
+When AI Edit has deleted pages, the sidebar shows **Deleted pages** with how
+many there are. It lists each page, when it was deleted and the instruction
+behind it. **Restore page** brings the page back with the text it had when it
+was deleted (its `updated:` date is set to today) and opens it. The restore
+shows in the page's history as **Restored**.
+
+Opening a link to a deleted page shows **This page was deleted** with the same
+**Restore page** button.
+
+A page can't be restored while another page with the same name exists.
 
 ---
 
@@ -737,21 +792,20 @@ Run `kiro-cli login` in Terminal yourself and finish the steps, then click
 
 **"An older AI agent service is already running on port 8000"**
 
-Another program is using the AI agent service's port. It's usually another copy
-of Wiki Explorer, an older version, or a copy started from source with `./run`.
-Quit the other Wiki Explorer, or stop `./run` with Ctrl+C. To see what's using
-the port:
+This only happens when running the app from source (`npm run electron:dev`),
+which uses port 8000 and reuses an AI agent service already running there. An
+older one is running, for example from `./run`. Stop it with Ctrl+C, or find it
+with `lsof -i :8000`, then click **Retry**.
 
-```bash
-lsof -i :8000
-```
+**"Another program is using port 8000, which the AI agent service needs in development."**
 
-Then click **Retry**.
+Also only when running from source. Stop that program (`lsof -i :8000` shows
+it), or use the packaged app, which picks a free port.
 
 **"Wiki Explorer could not start its AI services." with "The AI agent service is not responding."**
 
-Something other than Wiki Explorer may be using port 8000. Check with
-`lsof -i :8000`, stop that program, and click **Retry**.
+The AI agent service started but stopped answering. Click **Retry**, which starts
+it again.
 
 **"Wiki Explorer could not start its local server."**
 
@@ -865,13 +919,17 @@ and a `"detail"` message.
 
 ### Port Conflicts
 
-If ports are already in use:
+The desktop app picks free ports itself: the first free one from 3001 for its
+server and from 8000 for its AI agent service. A port counts as taken if
+another program listens on it at `127.0.0.1` or `::1`.
+
+Running from source uses fixed ports. If they're already in use:
 
 | Port | Service | Fix |
 |------|---------|-----|
 | 5173 | Vite (running from source) | `lsof -i :5173`, then stop that process |
-| 3001 | Express (running from source) | `lsof -i :3001`, then stop that process. The desktop app picks the next free port itself. |
-| 8000 | AI agent service | `lsof -i :8000`, then stop that process |
+| 3001 | Express (running from source) | `lsof -i :3001`, then stop that process |
+| 8000 | AI agent service (running from source) | `lsof -i :8000`, then stop that process |
 
 `./run` stops earlier copies of its own services on these ports before it
 starts.

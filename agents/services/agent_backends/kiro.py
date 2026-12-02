@@ -56,10 +56,29 @@ def resolve_cli_path() -> Optional[str]:
         home / ".toolbox" / "bin" / "kiro-cli",
         Path("/opt/homebrew/bin/kiro-cli"),
         Path("/usr/local/bin/kiro-cli"),
+        *windows_cli_candidates(),
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
+
+
+def windows_cli_candidates(environ=None) -> list:
+    """Where Kiro's Windows installer may put kiro-cli.exe. It adds the folder
+    to PATH, but processes that were already running (like this service, after
+    the app installs Kiro CLI) keep the old PATH. Not verified on Windows: the
+    all-users folder is from install.ps1, the per-user one is a guess."""
+    environ = os.environ if environ is None else environ
+    if environ is os.environ and os.name != "nt":
+        return []
+    bases = [environ.get("ProgramFiles"), environ.get("ProgramW6432")]
+    if environ.get("LOCALAPPDATA"):
+        bases.append(str(Path(environ["LOCALAPPDATA"]) / "Programs"))
+    candidates = []
+    for base in dict.fromkeys(b for b in bases if b):
+        folder = Path(base) / "Kiro-Cli"
+        candidates += [folder / "kiro-cli.exe", folder / "bin" / "kiro-cli.exe"]
+    return candidates
 
 
 def _roots(wiki_root: Path) -> list:

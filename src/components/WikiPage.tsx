@@ -4,8 +4,9 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import rehypeRaw from 'rehype-raw'
-import { Link2, ArrowLeft, FileText, Tag, Calendar, BookOpen, Loader2, AlertCircle, Edit3, History, Eye } from 'lucide-react'
-import { useWikiPage } from '../hooks/useWiki'
+import { Link2, ArrowLeft, FileText, Tag, Calendar, BookOpen, Loader2, AlertCircle, Edit3, History, Eye, Trash2 } from 'lucide-react'
+import { useDeletedPages, useWikiPage } from '../hooks/useWiki'
+import { RestorePageButton } from './DeletedPagesView'
 import { useTheme } from '../ThemeContext'
 import PageEditor from './PageEditor'
 import PageHistory from './PageHistory'
@@ -74,13 +75,17 @@ export default function WikiPage() {
   }, [theme])
 
   const { page, loading, error, reload } = useWikiPage(wikiId, pageId)
+  // Only asked when the page is missing: was it deleted by AI Edit? (AI Edit
+  // never deletes the index.)
+  const missing = !loading && (Boolean(error) || !page) && pageId !== 'index'
+  const { pages: deletedPages, loading: deletedLoading } = useDeletedPages(wikiId, pageId, missing)
 
   // Reset to view tab when page changes
   useEffect(() => {
     setActiveTab('view')
   }, [pageId])
 
-  if (loading) {
+  if (loading || (missing && deletedLoading)) {
     return (
       <div className="flex items-center justify-center h-64">
         <Loader2 className="animate-spin text-[var(--accent)]" size={24} />
@@ -100,6 +105,31 @@ export default function WikiPage() {
       )
     }
 
+    const deleted = deletedPages.find((d) => d.slug === pageId)
+    if (deleted) {
+      return (
+        <div className="max-w-3xl mx-auto px-8 py-12">
+          <div className="flex items-center gap-3 text-[var(--text-primary)] mb-4">
+            <Trash2 size={20} className="text-[var(--text-muted)]" />
+            <span className="font-medium">This page was deleted: {pageId}</span>
+          </div>
+          <p className="text-[var(--text-muted)] text-sm mb-4">
+            AI Edit deleted it on {new Date(deleted.deleted_at).toLocaleDateString()}
+            {deleted.instruction ? ` ("${deleted.instruction}")` : ''}. You can bring it back as it was.
+          </p>
+          <div className="flex items-center gap-4">
+            <RestorePageButton wikiId={wikiId} slug={deleted.slug} onRestored={reload} />
+            <button
+              onClick={() => navigate(-1)}
+              className="flex items-center gap-2 text-sm text-[var(--accent)] hover:underline"
+            >
+              <ArrowLeft size={14} />
+              Go back
+            </button>
+          </div>
+        </div>
+      )
+    }
     return (
       <div className="max-w-3xl mx-auto px-8 py-12">
         <div className="flex items-center gap-3 text-[var(--error)] mb-4">

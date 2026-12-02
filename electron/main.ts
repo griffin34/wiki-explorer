@@ -3,7 +3,8 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import { spawn, ChildProcess } from 'child_process'
 import fs from 'fs'
-import net from 'net'
+import { describeProgress, installKiroCli, InstallError } from './kiroCliInstaller.js'
+import { findFreePort, isPortFree } from './ports.js'
 
 // ESM doesn't have __dirname, so we define it
 const __filename = fileURLToPath(import.meta.url)
@@ -16,10 +17,16 @@ let splashWindow: BrowserWindow | null = null
 let serverProcess: ChildProcess | null = null
 let agentProcess: ChildProcess | null = null
 
-// Ports - apiPort is dynamic in production to avoid conflicts
-let apiPort = 3001
+// Ports. The packaged app uses the first free port from each default, so other
+// programs on these ports don't stop it. Development uses the defaults as they
+// are: `npm run dev` starts the server on 3001 and expects the agent on 8000.
+const DEFAULT_API_PORT = 3001
+const DEFAULT_AGENT_PORT = 8000
+let apiPort = DEFAULT_API_PORT
 const VITE_PORT = 5173
-const AGENT_PORT = 8000
+let agentPort = DEFAULT_AGENT_PORT
+/** Why the agent service couldn't start, when there is a specific reason. */
+let agentStartError: string | null = null
 
 // AI service status tracking
 interface AIServiceStatus {
@@ -85,26 +92,6 @@ function closeSplash(): void {
 }
 
 /**
- * Find an available port starting from the preferred port
- */
-async function findAvailablePort(startPort: number): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer()
-    server.listen(startPort, '127.0.0.1', () => {
-      const port = (server.address() as net.AddressInfo).port
-      server.close(() => resolve(port))
-    })
-    server.on('error', () => {
-      if (startPort < 65535) {
-        resolve(findAvailablePort(startPort + 1))
-      } else {
-        reject(new Error('No available ports'))
-      }
-    })
-  })
-}
-
-/**
  * Get the user data directory for persistent storage
  */
 function getUserDataDir(): string {
@@ -166,21 +153,12 @@ function getProjectRoot(): string {
   return path.resolve(app.getAppPath(), '..')
 }
 
-/**
- * Check if a port is in use
- */
-async function isPortInUse(port: number): Promise<boolean> {
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}`)
-    return response.ok || response.status < 500
-  } catch {
-    return false
-  }
-}
 
 /** The fields of the agent service's GET /health that startup uses. */
 interface AgentHealth {
   ready: boolean
+  /** The backend id, e.g. "kiro" */
+  backend?: string
   backend_name?: string
   installed?: boolean
   signed_in?: boolean
@@ -195,7 +173,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 async function fetchAgentHealth(): Promise<AgentHealth | null> {
   try {
-    const res = await fetch(`http://127.0.0.1:${AGENT_PORT}/health`)
+    const res = await fetch(`http://127.0.0.1:${agentPort}/health`)
     return res.ok ? ((await res.json()) as AgentHealth) : null
   } catch {
     return null
@@ -252,24 +230,54 @@ async function startupDialog(message: string, detail: string, buttons: string[])
   return response
 }
 
+/** Set while Kiro CLI is downloading or installing, so quitting can stop it. */
+let cliInstall: AbortController | null = null
+
+/**
+ * Download and install Kiro CLI, showing progress on the splash screen. On
+ * failure, tell the user why; the caller then checks again either way.
+ */
+async function installAgentCli(name: string, installUrl?: string | null): Promise<void> {
+  cliInstall = new AbortController()
+  try {
+    const { version } = await installKiroCli({
+      signal: cliInstall.signal,
+      onProgress: (progress) => updateSplashStatus(describeProgress(progress)),
+    })
+    console.log(`[Electron] Installed Kiro CLI ${version}`)
+    updateSplashStatus('Checking the AI agent...')
+  } catch (err) {
+    if (isQuitting) return
+    console.error('[Electron] Kiro CLI install failed:', err)
+    const reason = err instanceof InstallError ? err.message : `Something went wrong: ${String(err)}`
+    await startupDialog(
+      `${name} could not be installed`,
+      `${reason}\n\nYou can try again, or install it yourself${installUrl ? ` from ${installUrl}` : ''} and click Retry.`,
+      ['OK'],
+    )
+  } finally {
+    cliInstall = null
+  }
+}
+
 /**
  * Block until the agent CLI is installed and signed in, helping the user get
  * there. Resolves true when ready, false if the user chose to quit. Throws a
  * user-facing message if the agent service itself isn't working.
  */
 async function ensureAIReady(): Promise<boolean> {
-  if (aiStatus.agent !== 'ready') throw new Error('The AI agent service could not be started.')
+  if (aiStatus.agent !== 'ready') throw new Error(agentStartError ?? 'The AI agent service could not be started.')
   updateSplashStatus('Checking the AI agent...')
 
   for (;;) {
     const health = await fetchAgentHealth()
     if (!health) throw new Error('The AI agent service is not responding.')
     if (typeof health.ready !== 'boolean' || health.installed === undefined) {
-      // An agent service from an older build (for example one still running)
-      // can't report on the agent CLI.
+      // Only in development, which reuses a service already on the port: one
+      // from an older build can't report on the agent CLI.
       throw new Error(
-        `An older AI agent service is already running on port ${AGENT_PORT}. ` +
-          'Quit it (or the other Wiki Explorer) and try again.'
+        `An older AI agent service is already running on port ${agentPort}. ` +
+          'Quit it and try again.'
       )
     }
     aiStatus.backendName = health.backend_name || 'the AI agent'
@@ -281,13 +289,25 @@ async function ensureAIReady(): Promise<boolean> {
     const name = health.backend_name || 'The AI agent'
 
     if (!health.installed) {
+      // The app can install Kiro CLI itself; other agent CLIs are installed by the user.
+      const canInstall = health.backend === 'kiro'
+      const install = `Install ${name}`
+      const buttons = canInstall ? [install, 'Retry', 'Open download page', 'Quit'] : ['Retry', 'Open download page', 'Quit']
       const choice = await startupDialog(
         `Wiki Explorer needs ${name}`,
-        `Wiki Explorer does its AI work with ${name}, using your account. Install it, then click Retry.`,
-        ['Retry', 'Open download page', 'Quit'],
+        canInstall
+          ? `Wiki Explorer does its AI work with ${name}, using your account. Click "${install}" to download ` +
+              `it from Kiro (a few hundred MB) and install it for you. Or install it yourself and click Retry.`
+          : `Wiki Explorer does its AI work with ${name}, using your account. Install it, then click Retry.`,
+        buttons,
       )
-      if (choice === 2) return false
-      if (choice === 1 && health.install_url) await shell.openExternal(health.install_url)
+      const action = buttons[choice]
+      if (action === 'Quit') return false
+      if (action === 'Open download page' && health.install_url) await shell.openExternal(health.install_url)
+      if (action === install) {
+        await installAgentCli(name, health.install_url)
+        if (isQuitting) return false
+      }
       continue
     }
 
@@ -331,10 +351,38 @@ async function ensureAIReady(): Promise<boolean> {
  * In production: uses bundled PyInstaller executable
  */
 async function startAgentService(): Promise<void> {
-  if (await isPortInUse(AGENT_PORT)) {
-    console.log('[Electron] Agent service already running on port', AGENT_PORT)
-    aiStatus.agent = 'ready'
-    return
+  agentStartError = null
+  if (isDev) {
+    // Development keeps port 8000, because `npm run dev:server` expects the
+    // agent there, and reuses a service already running (scripts/start-ai.sh).
+    agentPort = DEFAULT_AGENT_PORT
+    if (await fetchAgentHealth()) {
+      console.log('[Electron] Dev mode: using the agent service already on port', agentPort)
+      aiStatus.agent = 'ready'
+      return
+    }
+    if (!(await isPortFree(agentPort))) {
+      agentStartError =
+        `Another program is using port ${agentPort}, which the AI agent service needs in development. ` +
+        'Stop that program, or run the packaged app, which picks a free port.'
+      aiStatus.agent = 'unavailable'
+      return
+    }
+  } else {
+    // The packaged app always runs its own agent service, on the first free
+    // port from 8000, and leaves whatever else is on a port alone.
+    if (agentProcess) {
+      agentProcess.kill() // a retry must not leave the previous attempt running
+      agentProcess = null
+    }
+    try {
+      agentPort = await findFreePort(DEFAULT_AGENT_PORT, { avoid: [apiPort] })
+    } catch (err) {
+      agentStartError = err instanceof Error ? err.message : String(err)
+      aiStatus.agent = 'unavailable'
+      return
+    }
+    console.log(`[Electron] Using port ${agentPort} for the agent service`)
   }
 
   let agentCommand: string
@@ -381,6 +429,7 @@ async function startAgentService(): Promise<void> {
   const agentEnv: NodeJS.ProcessEnv = {
     ...process.env,
     PYTHONUNBUFFERED: '1',
+    AGENT_PORT: String(agentPort),
     // Where the agent posts progress events (the server's port is picked first).
     EXPRESS_URL: `http://127.0.0.1:${apiPort}`,
   }
@@ -393,29 +442,44 @@ async function startAgentService(): Promise<void> {
   }
 
   console.log('[Electron] Starting agent service:', agentCommand)
-  agentProcess = spawn(agentCommand, agentArgs, {
+  const child = spawn(agentCommand, agentArgs, {
     cwd: agentCwd,
     stdio: 'pipe',
     env: agentEnv,
   })
+  agentProcess = child
+  let exited = false
 
-  agentProcess.stdout?.on('data', (data) => console.log('[Agent]', data.toString().trim()))
-  agentProcess.stderr?.on('data', (data) => console.log('[Agent]', data.toString().trim()))
-  agentProcess.on('error', (err) => {
+  child.stdout?.on('data', (data) => console.log('[Agent]', data.toString().trim()))
+  child.stderr?.on('data', (data) => console.log('[Agent]', data.toString().trim()))
+  child.on('error', (err) => {
+    exited = true
     console.error('[Agent] Error:', err)
     aiStatus.agent = 'unavailable'
   })
+  child.on('exit', (code) => {
+    exited = true
+    if (agentProcess === child) agentProcess = null
+    console.warn('[Agent] Exited with code', code)
+  })
 
-  // Wait for agent to be ready (with graceful timeout)
-  const ready = await waitForServerWithStatus(`http://127.0.0.1:${AGENT_PORT}/health`, 30)
+  // Wait up to 15 seconds for its /health; stop waiting if it exits (for
+  // example because another program took the port in the meantime).
+  let ready = false
+  for (let attempt = 0; attempt < 30 && !exited && !ready; attempt++) {
+    const health = await fetchAgentHealth()
+    ready = health !== null && typeof health.ready === 'boolean'
+    if (!ready) await sleep(500)
+  }
   if (ready) {
     aiStatus.agent = 'ready'
-    console.log('[Electron] Agent service ready')
+    console.log(`[Electron] Agent service ready on port ${agentPort}`)
   } else {
     aiStatus.agent = 'unavailable'
     console.warn('[Electron] Agent service failed to start')
   }
 }
+
 
 /**
  * Update the overall AI status from the agent service and its CLI.
@@ -484,7 +548,7 @@ async function startAIServices(): Promise<boolean> {
       )
       if (!retry) return false
       updateSplashStatus('Retrying...')
-      if (!(await isPortInUse(AGENT_PORT))) await startAgentService()
+      if (!(await fetchAgentHealth())) await startAgentService()
     }
   }
 
@@ -548,6 +612,8 @@ async function startServer(): Promise<boolean> {
       WIKI_DATA_DIR: userDataDir,
       WIKI_TEMPLATE_DIR: wikiTemplatePath,
       WIKI_FRONTEND_DIR: frontendPath,
+      // The agent service's port, picked before the server starts.
+      AGENT_SERVICE_URL: `http://127.0.0.1:${agentPort}`,
     },
     stdio: 'pipe',
     cwd: unpackedPath,
@@ -583,26 +649,6 @@ async function startServer(): Promise<boolean> {
     await sleep(500)
   }
   console.error('[Electron] Server did not respond in time')
-  return false
-}
-
-/**
- * Poll until the server responds or timeout. Returns success status.
- */
-async function waitForServerWithStatus(url: string, maxAttempts: number): Promise<boolean> {
-  console.log(`[Electron] Polling ${url} (max ${maxAttempts} attempts)...`)
-  for (let i = 0; i < maxAttempts; i++) {
-    try {
-      const response = await fetch(url)
-      if (response.ok) {
-        console.log(`[Electron] Server ready at ${url} (attempt ${i + 1})`)
-        return true
-      }
-    } catch {
-      // Service not ready yet
-    }
-    await new Promise((r) => setTimeout(r, 500))
-  }
   return false
 }
 
@@ -764,8 +810,25 @@ function createMenu(): void {
   Menu.setApplicationMenu(menu)
 }
 
+// One copy of the app at a time. A second copy would start its own services on
+// other ports and could process the same inbox files twice; opening the app
+// again brings the running copy forward instead.
+const isPrimaryInstance = app.requestSingleInstanceLock()
+if (!isPrimaryInstance) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : splashWindow
+    if (!win || win.isDestroyed()) return
+    if (win.isMinimized()) win.restore()
+    win.show()
+    win.focus()
+  })
+}
+
 // App lifecycle
 app.whenReady().then(async () => {
+  if (!isPrimaryInstance) return
   // Show splash screen immediately
   createSplashWindow()
   
@@ -800,10 +863,12 @@ app.whenReady().then(async () => {
     }
   })
   
-  // Pick the server's port first: the agent service is told where to send events.
+  // Pick the server's port first: the agent service is told where to send
+  // events. The agent's port is picked when it starts, and the server is told
+  // that one.
   if (!isDev) {
     try {
-      apiPort = await findAvailablePort(3001)
+      apiPort = await findFreePort(DEFAULT_API_PORT)
       console.log(`[Electron] Using port ${apiPort} for API server`)
     } catch (err) {
       console.error('[Electron] Failed to find available port:', err)
@@ -848,6 +913,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   console.log('[Electron] Shutting down services...')
   isQuitting = true
+  cliInstall?.abort() // stop a Kiro CLI download in progress
   
   // Clean up all processes
   if (agentProcess) {

@@ -9,14 +9,14 @@ from fastapi.testclient import TestClient
 
 import main
 from agents.ask import AskAgent, cited_pages
-from agents.bulk_edit import BulkEditAgent
+from agents.bulk_edit import BulkEditAgent, conversation_label, edit_prompt, parse_deletions
 from agents.create_wiki import (
     CreateWikiAgent,
     fill_initial_prompt,
     parse_proposal,
     slugify,
 )
-from models.schemas import WikiConfig
+from models.schemas import EditTurn, WikiConfig
 from services.agent_backends import AgentMode, AgentRunError
 from services.changelog_service import ChangelogService
 from tests.fakes import FakeBackend
@@ -248,6 +248,128 @@ async def test_apply_unknown_preview(wiki, tmp_path):
         await agent.apply("w1", "edit_nope", None)
 
 
+def test_edit_prompt_tells_the_agent_how_to_delete_and_carries_the_conversation():
+    first = edit_prompt("identify duplicates", "2026-11-02")
+    assert "DELETE wiki/<path>.md" in first and first.endswith("identify duplicates")
+    assert "conversation" not in first
+
+    reply = edit_prompt(
+        "Make the changes you suggested.", "2026-11-02",
+        [EditTurn(instruction="identify duplicates", reply="1. people/marcus.md duplicates people/marcus-lee.md")],
+    )
+    assert reply.index("identify duplicates") < reply.index("people/marcus.md duplicates") < reply.index("[User, now]")
+    assert "nothing from them was saved" in reply  # its earlier "I changed X" replies weren't applied
+    assert reply.endswith("[User, now]\nMake the changes you suggested.")
+    assert conversation_label("Make the changes you suggested.", [EditTurn(instruction="identify duplicates")]) == (
+        "identify duplicates → Make the changes you suggested."
+    )
+
+
+def test_parse_deletions_accepts_only_existing_pages():
+    base = {"people/marcus.md": "x", "people/marcus-lee.md": "y", "index.md": "i", "log.md": "l"}
+    reply = "\n".join([
+        "Merged Marcus into people/marcus-lee.md.",
+        "",
+        "DELETE wiki/people/marcus.md",
+        "- `DELETE wiki/people/marcus.md`",  # repeated, as a list item in backticks
+        "DELETE wiki/log.md",
+        "DELETE raw/emails/a.eml",
+        "DELETE wiki/../wiki.md",
+        "DELETE wiki/people/nobody.md",
+        "Delete wiki/people/aisha.md is not a command",
+    ])
+
+    pages, message = parse_deletions(reply, base)
+
+    assert pages == ["people/marcus.md"]
+    assert message.startswith("Merged Marcus into people/marcus-lee.md.")
+    assert "Delete wiki/people/aisha.md is not a command" in message
+    assert "DELETE wiki/people/marcus.md" not in message
+    assert "- wiki/log.md: the wiki needs it" in message
+    assert "- raw/emails/a.eml: it isn't under wiki/" in message
+    assert "- wiki/../wiki.md: it isn't a wiki page" in message
+    assert "- wiki/people/nobody.md: there is no such page" in message
+
+
+def test_parse_deletions_leaves_a_plain_reply_alone():
+    assert parse_deletions("No duplicates found.", {"a.md": ""}) == ([], "No duplicates found.")
+
+
+def _merge_marcus(cwd: Path) -> None:
+    """The agent merges people/marcus.md into marcus-lee.md and rewrites the old page first."""
+    people = cwd / "wiki" / "people"
+    (people / "marcus-lee.md").write_text('---\ntitle: "Marcus Lee"\n---\nLeads Inventory Sync. Likes chess.\n')
+    (people / "marcus.md").write_text("Merged into [[people/marcus-lee]].\n")
+
+
+@pytest.fixture
+def wiki_with_duplicate(wiki) -> Path:
+    (wiki / "wiki" / "people" / "marcus.md").write_text("---\ntitle: Marcus\n---\nLikes chess.\n")
+    return wiki
+
+
+async def test_preview_lists_the_pages_the_agent_asks_to_delete(wiki_with_duplicate, tmp_path):
+    backend = FakeBackend(on_write=_merge_marcus, write_reply="Merged the two Marcus pages.\nDELETE wiki/people/marcus.md")
+    agent = BulkEditAgent(backend, ChangelogService(), lambda: RULES, 60, scratch_parent=tmp_path)
+
+    preview = await agent.preview("w1", wiki_with_duplicate, "merge duplicates")
+
+    assert [c.page for c in preview.changes] == ["people/marcus-lee.md"]  # the rewrite of the deleted page is dropped
+    assert [(d.page, d.content) for d in preview.deletions] == [("people/marcus.md", "---\ntitle: Marcus\n---\nLikes chess.\n")]
+    assert preview.affected_pages == ["people/marcus-lee.md", "people/marcus.md"]
+    assert preview.message == "Merged the two Marcus pages."
+    assert "-Likes chess." in preview.preview_diff
+    assert (wiki_with_duplicate / "wiki" / "people" / "marcus.md").exists()  # nothing deleted yet
+
+
+async def test_apply_deletes_selected_pages_and_keeps_their_text_in_history(wiki_with_duplicate, tmp_path):
+    backend = FakeBackend(on_write=_merge_marcus, write_reply="Done.\nDELETE wiki/people/marcus.md")
+    agent = BulkEditAgent(backend, ChangelogService(), lambda: RULES, 60, scratch_parent=tmp_path)
+    preview = await agent.preview("w1", wiki_with_duplicate, "merge duplicates")
+
+    result = await agent.apply("w1", preview.edit_id, None)
+
+    assert result.applied_pages == ["people/marcus-lee.md", "people/marcus.md"]
+    assert result.deleted_pages == ["people/marcus.md"]
+    assert not (wiki_with_duplicate / "wiki" / "people" / "marcus.md").exists()
+    assert "Likes chess." in (wiki_with_duplicate / "wiki" / "people" / "marcus-lee.md").read_text()
+    day_file = next((wiki_with_duplicate / "wiki" / ".changelog").glob("????-??-??.json"))
+    [entry] = json.loads(day_file.read_text())
+    deleted = next(c for c in entry["changes"] if c["page"] == "people/marcus.md")
+    assert deleted["action"] == "delete" and deleted["after_content"] is None
+    assert deleted["before_content"] == "---\ntitle: Marcus\n---\nLikes chess.\n"
+
+
+async def test_apply_leaves_unselected_or_changed_deletions_alone(wiki_with_duplicate, tmp_path):
+    backend = FakeBackend(on_write=_merge_marcus, write_reply="DELETE wiki/people/marcus.md")
+    agent = BulkEditAgent(backend, ChangelogService(), lambda: RULES, 60, scratch_parent=tmp_path)
+    page = wiki_with_duplicate / "wiki" / "people" / "marcus.md"
+
+    preview = await agent.preview("w1", wiki_with_duplicate, "merge duplicates")
+    result = await agent.apply("w1", preview.edit_id, ["people/marcus-lee.md"])
+    assert result.deleted_pages == [] and page.exists()
+
+    preview = await agent.preview("w1", wiki_with_duplicate, "merge duplicates")
+    page.write_text(page.read_text() + "Edited by hand.\n")
+    result = await agent.apply("w1", preview.edit_id, ["people/marcus.md"])
+    assert result.skipped_pages == ["people/marcus.md"] and page.read_text().endswith("Edited by hand.\n")
+
+
+async def test_a_reply_sends_the_conversation_and_labels_the_history(wiki, tmp_path):
+    backend = FakeBackend(on_write=_rename_marcus)
+    agent = BulkEditAgent(backend, ChangelogService(), lambda: RULES, 60, scratch_parent=tmp_path)
+    turns = [EditTurn(instruction="find pages missing Billing", reply="Marcus's page doesn't mention Billing.")]
+
+    preview = await agent.preview("w1", wiki, "Make the changes you suggested.", turns)
+    await agent.apply("w1", preview.edit_id, ["people/marcus-lee.md"])
+
+    (_, prompt, _) = backend.calls[0]
+    assert "Marcus's page doesn't mention Billing." in prompt
+    assert preview.instruction == "find pages missing Billing → Make the changes you suggested."
+    [entry] = json.loads(next((wiki / "wiki" / ".changelog").glob("????-??-??.json")).read_text())
+    assert entry["instruction"] == preview.instruction
+
+
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
@@ -337,3 +459,18 @@ def test_apply_route_unknown_preview_is_404(client):
 
     assert response.status_code == 404
     assert "Preview the edit again" in response.json()["detail"]
+
+
+def test_preview_route_passes_the_conversation_and_returns_deletions(client, wiki, tmp_path):
+    (wiki / "wiki" / "people" / "marcus.md").write_text("Duplicate.\n")
+    backend = FakeBackend(write_reply="DELETE wiki/people/marcus.md")
+    with patch.object(main.bulk_edit_agent, "_backend", backend), \
+            patch.object(main.bulk_edit_agent, "_scratch_parent", tmp_path):
+        body = client.post("/edit/preview", json={
+            "wiki_id": "w1", "instruction": "Make the changes you suggested.",
+            "history": [{"instruction": "identify duplicates", "reply": "marcus.md duplicates marcus-lee.md"}],
+        }).json()
+
+    assert body["instruction"] == "identify duplicates → Make the changes you suggested."
+    assert body["deletions"] == [{"page": "people/marcus.md", "content": "Duplicate.\n"}]
+    assert "marcus.md duplicates marcus-lee.md" in backend.calls[0][1]

@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from services.agent_backends import AgentAuthError, AgentMode, AgentRunError, get_backend
-from services.agent_backends.kiro import AGENT_NAME, KiroBackend, agent_config, parse_stream
+from services.agent_backends.kiro import AGENT_NAME, KiroBackend, agent_config, parse_stream, windows_cli_candidates
 
 RULES = "This folder is a personal second-brain wiki. Read @wiki.md."
 
@@ -239,6 +239,27 @@ async def test_status_not_signed_in_offers_the_login_command(tmp_path, monkeypat
     assert status.sign_in_hint == "kiro-cli login"
     assert status.sign_in_command == [str(tmp_path / "fake-kiro-cli"), "login"]  # full path, for a GUI app
     assert status.install_url == "https://kiro.dev/cli"
+
+
+def test_windows_cli_candidates_cover_the_installer_folders():
+    environ = {
+        "ProgramFiles": r"C:\Program Files",
+        "ProgramW6432": r"C:\Program Files",  # same folder: listed once
+        "LOCALAPPDATA": r"C:\Users\dana\AppData\Local",
+    }
+    found = [str(p).replace("\\", "/") for p in windows_cli_candidates(environ)]
+    assert found == [
+        "C:/Program Files/Kiro-Cli/kiro-cli.exe",
+        "C:/Program Files/Kiro-Cli/bin/kiro-cli.exe",
+        "C:/Users/dana/AppData/Local/Programs/Kiro-Cli/kiro-cli.exe",
+        "C:/Users/dana/AppData/Local/Programs/Kiro-Cli/bin/kiro-cli.exe",
+    ]
+    assert windows_cli_candidates({}) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="checks the non-Windows default")
+def test_windows_cli_candidates_are_skipped_elsewhere():
+    assert windows_cli_candidates() == []
 
 
 async def test_status_not_installed(tmp_path, monkeypatch):

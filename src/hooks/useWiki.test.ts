@@ -8,6 +8,8 @@ import {
   useSearch,
   useRawFiles,
   useLog,
+  useDeletedPages,
+  restoreDeletedPage,
   useWikiSocket,
   detectIDEs,
   openInIDE,
@@ -241,6 +243,57 @@ describe('useLog', () => {
     const { result } = renderHook(() => useLog('w1'))
     await waitFor(() => expect(result.current.loading).toBe(false))
     expect(result.current.entries).toEqual([])
+  })
+})
+
+// ── Deleted pages ─────────────────────────────────────────────────────────────
+
+describe('useDeletedPages', () => {
+  const deleted = [{ page: 'people/marcus.md', slug: 'people/marcus', deleted_at: '2026-11-02T10:00:00Z', entry_id: 'e1' }]
+
+  it('fetches the deleted pages', async () => {
+    vi.stubGlobal('fetch', okFetch({ pages: deleted }))
+    const { result } = renderHook(() => useDeletedPages('w1'))
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    expect(result.current.pages).toEqual(deleted)
+    expect(vi.mocked(fetch).mock.calls[0][0]).toContain('/api/wikis/w1/deleted-pages')
+  })
+
+  it('reports loading until the first fetch, and fetches nothing while disabled', async () => {
+    const fetchMock = okFetch({ pages: deleted })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result, rerender } = renderHook(({ enabled }) => useDeletedPages('w1', undefined, enabled), {
+      initialProps: { enabled: false },
+    })
+    expect(result.current.loading).toBe(false)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    rerender({ enabled: true })
+    expect(result.current.loading).toBe(true) // before the fetch, not "no deleted pages"
+    await waitFor(() => expect(result.current.pages).toEqual(deleted))
+    expect(result.current.loading).toBe(false)
+  })
+
+  it('returns an empty list on failure', async () => {
+    vi.stubGlobal('fetch', failFetch(500))
+    const { result } = renderHook(() => useDeletedPages('w1'))
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    expect(result.current.pages).toEqual([])
+  })
+})
+
+describe('restoreDeletedPage', () => {
+  it('posts to the restore route and returns the slug', async () => {
+    vi.stubGlobal('fetch', okFetch({ success: true, slug: 'people/marcus' }))
+    await expect(restoreDeletedPage('w1', 'people/marcus')).resolves.toBe('people/marcus')
+    const [url, init] = vi.mocked(fetch).mock.calls[0]
+    expect(url).toContain('/api/wikis/w1/pages/people%2Fmarcus/restore')
+    expect(init).toMatchObject({ method: 'POST' })
+  })
+
+  it("throws the server's error", async () => {
+    vi.stubGlobal('fetch', failFetch(409, 'Conflict', { error: 'A page with this name exists' }))
+    await expect(restoreDeletedPage('w1', 'people/marcus')).rejects.toThrow('A page with this name exists')
   })
 })
 

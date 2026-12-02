@@ -351,7 +351,7 @@ async def ask(req: AskRequest) -> AskResponse:
 async def preview_edit(req: EditPreviewRequest) -> EditPreviewResponse:
     root = _content_root(req.wiki_id)
     try:
-        return await bulk_edit_agent.preview(req.wiki_id, root, req.instruction)
+        return await bulk_edit_agent.preview(req.wiki_id, root, req.instruction, req.history)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

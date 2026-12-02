@@ -95,10 +95,25 @@ class PageChange(BaseModel):
     edited_content: Optional[str] = None  # Full content after edit
 
 
+class EditTurn(BaseModel):
+    """An earlier exchange in the same AI edit: what the user asked and what the agent replied."""
+    instruction: str
+    reply: str = ""
+
+
 class EditPreviewRequest(BaseModel):
     """Request to preview an AI bulk edit."""
     wiki_id: str
     instruction: str
+    # Earlier exchanges, oldest first, when the user replies to the agent
+    # (e.g. "Make the changes you suggested").
+    history: list[EditTurn] = []
+
+
+class PageDeletion(BaseModel):
+    """A page the agent asked to delete (it can't delete files itself)."""
+    page: str  # relative to wiki/, e.g. "people/marcus.md"
+    content: str  # the page's text, which the delete removes
 
 
 class EditPreviewResponse(BaseModel):
@@ -109,6 +124,7 @@ class EditPreviewResponse(BaseModel):
     affected_pages: list[str]
     preview_diff: str
     message: str = ""  # the agent's reply, e.g. why it changed nothing
+    deletions: list[PageDeletion] = []
 
 
 class EditApplyRequest(BaseModel):
@@ -125,6 +141,7 @@ class EditApplyResponse(BaseModel):
     revision_count: int
     changelog_recorded: bool
     skipped_pages: list[str] = []  # changed since the preview, so not overwritten
+    deleted_pages: list[str] = []  # the applied pages that were deletions
 
 
 # ASK

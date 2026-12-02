@@ -88,6 +88,18 @@ export interface LogEntry {
   body: string
 }
 
+/** A page AI Edit deleted, which can be restored (GET /api/wikis/:id/deleted-pages). */
+export interface DeletedPage {
+  /** Path relative to wiki/, e.g. "people/marcus.md" */
+  page: string
+  /** Page id for routes, e.g. "people/marcus" */
+  slug: string
+  deleted_at: string
+  entry_id: string
+  /** The AI Edit instruction behind the delete */
+  instruction?: string
+}
+
 export type WsEvent =
   | { event: 'file:add'; data: { path: string; wikiId: string } }
   | { event: 'file:change'; data: { path: string; wikiId: string } }

@@ -820,6 +820,81 @@ describe('page edit history', () => {
   })
 })
 
+describe('deleted pages', () => {
+  let wikiId: string
+  const base = path.join(tmpDir, 'deleted-pages-test')
+  const pagePath = path.join(base, 'wiki', 'people', 'marcus.md')
+  const deletedText = '---\ntitle: Marcus\nupdated: 2026-10-20\n---\nLikes chess.\n'
+
+  /** An AI Edit that deleted people/marcus.md, as the agent service records it. */
+  const writeDeleteEntry = (timestamp: string) =>
+    fs.writeFileSync(path.join(base, 'wiki', '.changelog', `${timestamp.slice(0, 10)}.json`), JSON.stringify([{
+      id: 'ai_bulk_del1',
+      timestamp,
+      type: 'ai_bulk',
+      instruction: 'identify duplicates → Make the changes you suggested.',
+      changes: [{
+        page: 'people/marcus.md', action: 'delete', revision: 2,
+        hunks: [{ line_start: 1, line_end: 5, before: deletedText, after: '' }],
+        before_content: deletedText, after_content: null,
+      }],
+      affected_pages: ['people/marcus.md'],
+      user: 'kiro',
+    }]))
+  const listDeleted = async () =>
+    (await request(app).get(`/api/wikis/${wikiId}/deleted-pages`)).body as {
+      pages: Array<{ page: string; slug: string; instruction?: string; content?: string }>
+    }
+
+  beforeAll(async () => {
+    makeWikiFolder(base)
+    fs.mkdirSync(path.join(base, 'wiki', '.changelog'), { recursive: true })
+    wikiId = await addWiki('Deleted Pages Test', base)
+  })
+  afterAll(async () => { await cleanup(wikiId) })
+
+  it('lists a page the history deleted, without its text', async () => {
+    writeDeleteEntry('2026-10-22T10:00:00.000000+00:00')
+    const { pages } = await listDeleted()
+    expect(pages).toEqual([expect.objectContaining({
+      page: 'people/marcus.md',
+      slug: 'people/marcus',
+      instruction: 'identify duplicates → Make the changes you suggested.',
+    })])
+    expect(pages[0].content).toBeUndefined()
+  })
+
+  it('restores the deleted page and records it in the page history', async () => {
+    const res = await request(app).post(`/api/wikis/${wikiId}/pages/people%2Fmarcus/restore`)
+    expect(res.status).toBe(200)
+    expect(res.body.slug).toBe('people/marcus')
+    const today = new Date().toISOString().split('T')[0]
+    expect(fs.readFileSync(pagePath, 'utf-8')).toBe(deletedText.replace('updated: 2026-10-20', `updated: ${today}`))
+    expect((await listDeleted()).pages).toEqual([])
+    const { revisions } = (await request(app).get(`/api/wikis/${wikiId}/pages/people%2Fmarcus/history`)).body as {
+      revisions: Array<{ type: string; action: string; restorable: boolean }>
+    }
+    expect(revisions[0]).toMatchObject({ type: 'revert', action: 'create', restorable: true })
+  })
+
+  it('refuses to restore over a page that exists', async () => {
+    const res = await request(app).post(`/api/wikis/${wikiId}/pages/people%2Fmarcus/restore`)
+    expect(res.status).toBe(409)
+  })
+
+  it('returns 404 for a page that was never deleted', async () => {
+    const res = await request(app).post(`/api/wikis/${wikiId}/pages/people%2Fnobody/restore`)
+    expect(res.status).toBe(404)
+  })
+
+  it('rejects a path outside the wiki', async () => {
+    const res = await request(app).post(`/api/wikis/${wikiId}/pages/..%2F..%2Fwiki/restore`)
+    expect([400, 404]).toContain(res.status)
+    expect(fs.readdirSync(base).sort()).toEqual(['raw', 'wiki', 'wiki.md'].filter((f) => fs.existsSync(path.join(base, f))))
+    expect(fs.existsSync(path.join(base, 'wiki', 'wiki.md'))).toBe(false)
+  })
+})
+
 // ── AI routes (proxied to the agent service) ──────────────────────────────────
 
 describe('AI routes', () => {

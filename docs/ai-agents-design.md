@@ -239,18 +239,39 @@ The same steps as the `/create-wiki` IDE skill, with prompts read from
 
 The agent edits files in place, so the preview runs on a copy.
 
-- **Preview** (`POST /edit/preview {wiki_id, instruction}`). The app copies
-  `wiki.md`, `.kiro/steering/` and `wiki/` (without `.changelog/`) into a
-  scratch folder and hard-links `raw/` into it. It runs the WRITE agent there
-  with today's date and the instruction, then compares the scratch `wiki/` with
-  the real one. The response has each changed or new page with hunks and full
-  text, a unified diff, and `message`, the agent's reply (for example, why it
-  changed nothing). The last 20 previews are kept in memory.
+- **Preview** (`POST /edit/preview {wiki_id, instruction, history?}`). The app
+  copies `wiki.md`, `.kiro/steering/` and `wiki/` (without `.changelog/`) into
+  a scratch folder and hard-links `raw/` into it. It runs the WRITE agent there
+  with today's date, a note on deleting pages (below) and the instruction, then
+  compares the scratch `wiki/` with the real one. The response has each changed
+  or new page with hunks and full text, the pages to delete, a unified diff,
+  and `message`, the agent's reply (for example, why it changed nothing). The
+  last 20 previews are kept in memory.
+- **Replies.** When a preview changes nothing (the agent only reported, for
+  example after "identify duplicates"), the panel offers **Make these changes**
+  and a reply box. The next preview sends `history`, the earlier instructions
+  and the agent's replies, and the prompt lists them before the new
+  instruction. Each run starts a fresh CLI session (the Kiro backend deletes
+  its session after every run) and a fresh scratch copy, so this is the only
+  memory the agent has. That matches an IDE user answering the assistant.
+  The history entry's instruction joins every instruction with ` → `.
+- **Deleting pages.** Kiro's file tools can't delete files, so the prompt
+  tells the agent to end its reply with `DELETE wiki/<path>.md`, one line per
+  page. `parse_deletions()` takes those lines out of the message. It accepts
+  only pages that exist in the real `wiki/`, aren't hidden and aren't
+  `index.md` or `log.md`; the others are listed in a note at the end of the
+  message. A deleted page's own edits are dropped from the preview.
 - **Apply** (`POST /edit/apply {wiki_id, edit_id, selected_pages}`). The app
-  writes the selected pages, or all of them if `selected_pages` is null. A page
-  whose real text changed since the preview is skipped and listed in
-  `skipped_pages`. One `ai_bulk` entry is recorded. Apply runs no agent, so it
-  isn't gated on readiness.
+  writes the selected pages and deletes the selected deletions, or all of them
+  if `selected_pages` is null. A page whose real text changed since the preview
+  is skipped and listed in `skipped_pages`. One `ai_bulk` entry is recorded; a
+  deleted page is a `delete` change whose `before_content` holds its text, and
+  `deleted_pages` lists them. Apply runs no agent, so it isn't gated on
+  readiness.
+- **Restoring a deleted page** is done by the Node server, not the agent
+  service: `GET /api/wikis/:id/deleted-pages` lists missing pages whose latest
+  change is such a delete, and `POST /api/wikis/:id/pages/*/restore` writes
+  the text back (never over an existing file) and records a `revert` entry.
 
 ## 6. Readiness and errors
 
@@ -266,7 +287,10 @@ ready), `sign_in_hint`, `install_url`, `sign_in_command`, `watchers` and
 that reason.
 
 Electron opens the window only when `/health` reports ready. If the CLI isn't
-installed it offers Retry, Open download page or Quit; if the user isn't signed
+installed it offers Install Kiro CLI (for the Kiro backend: download from
+Kiro's release manifest, checksum and, on macOS, Developer ID check, then
+Kiro's own installer; see `electron/kiroCliInstaller.ts`), Retry, Open
+download page or Quit; if the user isn't signed
 in, Sign in, Retry or Quit. On macOS, Sign in opens Terminal on a `.command`
 file that runs `sign_in_command` (`kiro-cli login`) and then polls for up to 10
 minutes; other platforms show the command. `WIKI_SKIP_AI_GATE=1` skips the gate
@@ -320,9 +344,9 @@ highest recorded revision and its front matter `revision`. `hunks` come from
 | `AGENT_FILE_TIMEOUT` | `300` | Seconds per filing run |
 | `WIKI_TEMPLATE_DIR` | repo `wiki-template/` | The packaged app points it at its bundled copy |
 | `VAULTS_FILE` | repo `data/vaults.json` | The packaged app points it at its user data folder |
-| `AGENT_PORT` | `8000` | Electron expects 8000; the server's `AGENT_SERVICE_URL` defaults to it |
+| `AGENT_PORT` | `8000` | The packaged app sets the first free port from 8000 and passes it to the server as `AGENT_SERVICE_URL`; development uses 8000 |
 | `EXPRESS_URL` | `http://127.0.0.1:3001` | Where progress events go; Electron sets it |
-| `KIRO_CLI_PATH` | unset | `kiro-cli` location. Otherwise: `PATH`, `~/.local/bin`, `~/.toolbox/bin`, `/opt/homebrew/bin`, `/usr/local/bin` |
+| `KIRO_CLI_PATH` | unset | `kiro-cli` location. Otherwise: `PATH`, `~/.local/bin`, `~/.toolbox/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and on Windows `Kiro-Cli\` under `%ProgramFiles%` and `%LOCALAPPDATA%\Programs` |
 
 On timeout the adapter kills the CLI and raises `AgentRunError`. Kiro's status
 check and session cleanup each get 30 s. The server gives agent calls 30 s,
@@ -374,8 +398,10 @@ cd agents && .venv/bin/python -m pytest evals --live -q -s
   isn't retried. Pages the agent changed before failing are still recorded.
 - **Timed-out runs.** The CLI is killed before its output is parsed, so that
   run's Kiro session isn't deleted.
-- **Bulk edit.** The preview ignores pages the agent deleted. Previews live in
-  memory and are lost when the agent service restarts.
+- **Bulk edit.** The agent deletes a page only by asking with a `DELETE` line;
+  a file removed from the scratch copy some other way is ignored. Replies
+  resend the whole conversation, so each one costs a full agent run. Previews
+  live in memory and are lost when the agent service restarts.
 - **ASK is read-only**, so the app can't do `wiki.md`'s "save this" step, and
   ASK writes nothing to `log.md`.
 - **History** tracks only `.md` files under `wiki/`.

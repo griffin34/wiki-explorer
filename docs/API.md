@@ -35,6 +35,8 @@ The port comes from the `PORT` environment variable (default `3001`). The packag
 | PUT | `/api/wikis/:id/pages/*` | Save a manual page edit |
 | GET | `/api/wikis/:id/pages/*/history` | Page revision history |
 | POST | `/api/wikis/:id/pages/*/revert` | Restore a page version |
+| GET | `/api/wikis/:id/deleted-pages` | Deleted pages that can be restored |
+| POST | `/api/wikis/:id/pages/*/restore` | Restore a deleted page |
 | GET | `/api/wikis/:id/graph` | Graph nodes and links |
 | GET | `/api/wikis/:id/search` | Keyword search (no AI) |
 | GET | `/api/wikis/:id/raw` | List source files under `raw/` |
@@ -445,6 +447,63 @@ Restore the page to its full text right after a recorded change (`after_content`
 curl -X POST http://localhost:3001/api/wikis/a1b2c3d4/pages/people%2Fdana-reyes/revert \
   -H "Content-Type: application/json" \
   -d '{"revision_id": "agent_add_5d2e8f10"}'
+```
+
+---
+
+#### GET /api/wikis/:id/deleted-pages
+
+Pages that can be restored: the page file is missing, the page's latest history change is a `delete`, and that change kept the page's text (`before_content`). AI Edit is the only part of the app that deletes pages. Newest deletion first.
+
+**Response:**
+```json
+{
+  "pages": [
+    {
+      "page": "people/marcus.md",
+      "slug": "people/marcus",
+      "deleted_at": "2026-11-02T10:00:00.000000+00:00",
+      "entry_id": "ai_bulk_3f9a2c1b",
+      "instruction": "identify duplicates → Make the changes you suggested."
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `page` | string | Page file relative to `wiki/` |
+| `slug` | string | Page ID for page routes |
+| `deleted_at` | string | Timestamp of the history entry that deleted it |
+| `entry_id` | string | That history entry |
+| `instruction` | string | The entry's instruction (or edit reason), if any |
+
+---
+
+#### POST /api/wikis/:id/pages/:pageId/restore
+
+Recreate a deleted page with the text it had when it was deleted. If that text has frontmatter, `updated:` is set to today. The server records a `revert` entry with `action: "create"` and the reason `Restored the page deleted on <date>`. It never overwrites a file.
+
+**Response:**
+```json
+{
+  "success": true,
+  "slug": "people/marcus",
+  "revision": 3,
+  "updated": "2026-11-02",
+  "changelogId": "revert_1a2b3c4d"
+}
+```
+
+**Error Responses:**
+- `400` `Invalid page path`
+- `404` `No deleted version of this page was found.`
+- `409` `A page with this name exists, so there is nothing to restore.`
+- `500` unexpected error
+
+**curl:**
+```bash
+curl -X POST http://localhost:3001/api/wikis/a1b2c3d4/pages/people%2Fmarcus/restore
 ```
 
 ---
@@ -1168,6 +1227,14 @@ Preview a bulk AI edit. The agent service copies the wiki to a scratch folder (`
 }
 ```
 
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `wiki_id` | string | ✓ | Wiki ID |
+| `instruction` | string | ✓ | What to change, or the user's reply to the agent's last answer |
+| `history` | array | | Earlier exchanges in the same edit, oldest first: `[{"instruction": "identify duplicates", "reply": "<the agent's message>"}]`. Sent when the user replies to a preview that changed nothing. The agent gets them before the new instruction, because each run starts without memory. Only the last 10 are used. |
+
+The prompt also tells the agent how to ask for a page to be deleted, because its file tools can't delete files: one line per page, `DELETE wiki/<path>.md`, in its reply.
+
 **Response:**
 ```json
 {
@@ -1194,17 +1261,19 @@ Preview a bulk AI edit. The agent service copies the wiki to a scratch folder (`
 | Field | Type | Description |
 |-------|------|-------------|
 | `edit_id` | string | Pass to `edit/apply` |
-| `instruction` | string | The instruction as sent |
+| `instruction` | string | The instruction as sent. With `history`, every instruction joined by ` → `, e.g. `identify duplicates → Make the changes you suggested.`; this is what the history entry records. |
 | `changes[].page` | string | Page file relative to `wiki/`, with `.md` |
 | `changes[].revision` | number | Always `0`; the number is assigned when applied |
 | `changes[].hunks` | array | Changed line ranges, as in page history |
 | `changes[].original_content` | string | Page text in the real wiki (`""` for a new page) |
 | `changes[].edited_content` | string | Page text the agent produced |
-| `affected_pages` | string[] | Pages that would change |
-| `preview_diff` | string | Unified diff of all changes |
-| `message` | string | The agent's reply, for example why it changed nothing |
+| `affected_pages` | string[] | Pages that would change or be deleted |
+| `preview_diff` | string | Unified diff of all changes and deletions |
+| `message` | string | The agent's reply without its `DELETE` lines, for example why it changed nothing. If it asked to delete a page that can't be deleted, a note at the end says which and why. |
+| `deletions[].page` | string | A page the agent asked to delete, relative to `wiki/` |
+| `deletions[].content` | string | That page's text in the real wiki |
 
-Only created and changed pages are listed. A page the agent deleted in the copy is not.
+The agent service accepts a `DELETE` line only for an existing page under `wiki/`, not hidden, and not `index.md` or `log.md`. If the agent also edited a page it asked to delete, only the deletion is listed. A file the agent removed from the copy some other way is ignored.
 
 The agent service keeps up to 20 previews in memory and drops the oldest. Applying a preview removes it.
 
@@ -1225,7 +1294,7 @@ curl -X POST http://localhost:3001/api/ai/edit/preview \
 
 #### POST /api/ai/edit/apply
 
-Write the selected pages from a preview into the real wiki and record one `ai_bulk` history entry. A page that changed in the real wiki since the preview is skipped, not overwritten. This route needs no AI, so it works while the agent CLI isn't ready.
+Write the selected pages from a preview into the real wiki, delete the selected `deletions`, and record one `ai_bulk` history entry. A deleted page is recorded with `action: "delete"` and its full text in `before_content`, which [restore](#post-apiwikisidpagespagerestore) uses. A page that changed in the real wiki since the preview is skipped, not overwritten or deleted. This route needs no AI, so it works while the agent CLI isn't ready.
 
 **Request Body:**
 ```json
@@ -1249,16 +1318,18 @@ Write the selected pages from a preview into the real wiki and record one `ai_bu
   "applied_pages": ["people/dana-reyes.md"],
   "revision_count": 1,
   "changelog_recorded": true,
-  "skipped_pages": []
+  "skipped_pages": [],
+  "deleted_pages": []
 }
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `applied_pages` | string[] | Pages written |
-| `revision_count` | number | Number of pages written |
+| `applied_pages` | string[] | Pages written or deleted |
+| `revision_count` | number | Number of pages written or deleted |
 | `changelog_recorded` | boolean | Whether a history entry was recorded |
 | `skipped_pages` | string[] | Pages that changed since the preview and were left alone |
+| `deleted_pages` | string[] | The applied pages that were deletions |
 
 **Error Responses:**
 - `404` `No preview <edit_id> for this wiki. Preview the edit again.`

@@ -188,6 +188,8 @@ if the wiki isn't registered.
 | `PUT /api/wikis/:id/pages/*` | Manual edit. Body `{content, reason?}` |
 | `GET /api/wikis/:id/pages/*/history` | `{revisions: [{id, timestamp, type, action, reason, instruction, revision, hunks, restorable}]}`, newest first |
 | `POST /api/wikis/:id/pages/*/revert` | Body `{revision_id}`. Restores that change's `after_content`. 409 for older entries without it |
+| `GET /api/wikis/:id/deleted-pages` | `{pages: [{page, slug, deleted_at, entry_id, instruction}]}`: missing pages whose latest change is a delete that kept their text |
+| `POST /api/wikis/:id/pages/*/restore` | Recreates a deleted page from that delete's `before_content`. 409 if the file exists, 404 if there is no such delete |
 | `GET /api/wikis/:id/graph` | Nodes and resolved links |
 | `GET /api/wikis/:id/search?q=` | Keyword search over titles and page text (not AI) |
 | `GET /api/wikis/:id/raw` | `{files, inboxExists}`: every file under `raw/`, without text copies or hidden files |
@@ -271,6 +273,8 @@ wiki-explorer/
 │
 ├── electron/
 │   ├── main.ts                    # Main process: splash, readiness, child processes, menu, IPC
+│   ├── kiroCliInstaller.ts        # Download, verify and install Kiro CLI (Install Kiro CLI button)
+│   ├── ports.ts                   # Free ports for the server and the agent service
 │   └── preload.ts                 # contextBridge: window.electronAPI
 │
 ├── public/fonts/
@@ -301,7 +305,8 @@ wiki-explorer/
 │   │   ├── PageEditor.tsx         # Manual editing
 │   │   ├── PageHistory.tsx        # Page history and restore
 │   │   ├── AskView.tsx            # Ask
-│   │   ├── AIEditPanel.tsx        # Bulk AI edit: preview, select, apply
+│   │   ├── AIEditPanel.tsx        # Bulk AI edit: preview, reply to the AI, select, apply
+│   │   ├── DeletedPagesView.tsx   # Pages AI Edit deleted, with Restore
 │   │   ├── IngestStatus.tsx       # AI status and ADD progress in the sidebar
 │   │   ├── AIToast.tsx            # ADD notifications
 │   │   ├── GraphView.tsx          # D3 link graph
@@ -602,7 +607,9 @@ The home page's "Add existing folder" dialog has a second way to start a wiki:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ AIEditPanel: POST /api/ai/edit/preview {wiki_id, instruction}              │
+│ AIEditPanel: POST /api/ai/edit/preview {wiki_id, instruction, history?}    │
+│   history: earlier [{instruction, reply}] when the user answers a preview  │
+│   that changed nothing ("Make these changes" or a typed reply)             │
 └────────────────────────────────────────────────────────────────────────────┘
                                        │
                                        ▼
@@ -612,35 +619,48 @@ The home page's "Add existing folder" dialog has a second way to start a wiki:
 │   • Make a scratch copy in a temp folder: wiki.md, .kiro/steering/ and     │
 │     wiki/ (without .changelog/) are copied; raw/ is hard-linked where      │
 │     possible                                                               │
-│   • backend.prepare() and the WRITE agent in the scratch copy, with the    │
-│     date and the instruction as the prompt                                 │
+│   • backend.prepare() and the WRITE agent in the scratch copy. The prompt  │
+│     is the date, how to ask for a page to be deleted                       │
+│     (DELETE wiki/<path>.md), any earlier exchanges, then the instruction   │
 │   • Snapshot the scratch wiki/, keep the changed pages in memory (the last │
 │     20 previews), delete the scratch copy                                  │
+│   • parse_deletions(): DELETE lines naming an existing page (not hidden,   │
+│     not index.md or log.md) become deletions; the rest are noted in the    │
+│     message                                                                │
 └────────────────────────────────────────────────────────────────────────────┘
                                        │
                                        ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ 2. Preview response                                                        │
 │   • {edit_id, instruction, changes: [{page, revision, hunks,               │
-│     original_content, edited_content}], affected_pages, preview_diff,      │
-│     message}                                                               │
-│   • message is the agent's reply, for example why it changed nothing       │
+│     original_content, edited_content}], deletions: [{page, content}],      │
+│     affected_pages, preview_diff, message}                                 │
+│   • message is the agent's reply without DELETE lines, for example why it  │
+│     changed nothing                                                        │
 └────────────────────────────────────────────────────────────────────────────┘
                                        │
                                        ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ 3. Apply: POST /api/ai/edit/apply {wiki_id, edit_id, selected_pages}       │
-│   • Writes each selected page, unless the real page changed since the      │
-│     preview (those are returned in skipped_pages)                          │
-│   • Records one ai_bulk history entry                                      │
+│   • Writes each selected page and deletes each selected deletion, unless   │
+│     the real page changed since the preview (returned in skipped_pages)    │
+│   • Records one ai_bulk history entry; a deletion is a "delete" change     │
+│     that keeps the page's text in before_content                           │
 │   • Response {edit_id, applied_pages, revision_count, changelog_recorded,  │
-│     skipped_pages}                                                         │
+│     skipped_pages, deleted_pages}                                          │
 │   • Needs no AI, so it isn't gated on readiness                            │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
 Previews live in the agent service's memory. After a restart, apply returns 404
 and the user has to preview again.
+
+Deleted pages are restored by the Node server. `GET /api/wikis/:id/deleted-pages`
+lists pages that are missing and whose latest history change is a delete with
+the page's text; the sidebar shows **Deleted pages** when there are any
+(`DeletedPagesView.tsx`), and `WikiPage.tsx` offers **Restore page** on a
+deleted page's URL. `POST /api/wikis/:id/pages/*/restore` writes the text back
+(never over an existing file) and records a `revert` entry with action `create`.
 
 ### 6. Manual Edits and Page History
 
@@ -687,7 +707,9 @@ a JSON array of entries, named by the UTC date:
 - `before_content` and `after_content` are the full file text. A restore
   (`POST .../revert {revision_id}`) writes that change's `after_content` back,
   with today's `updated:` date, and records a `revert` entry. Older entries
-  without `after_content` can't be restored, and the server answers 409.
+  without `after_content` can't be restored, and the server answers 409. A
+  page AI Edit deleted (`delete`, `after_content` null) is brought back from
+  its `before_content` by `POST .../restore`.
 
 The agent service's `ChangelogService` also keeps `wiki/.changelog/index.json`
 with edit counts and recent entries. The server skips that file when it reads
@@ -739,9 +761,12 @@ returns nothing usable.
 ### Kiro CLI adapter (`kiro.py`)
 
 - **Finding the CLI.** `KIRO_CLI_PATH` if set, then `PATH`, then
-  `~/.local/bin`, `~/.toolbox/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
-  Apps started from Finder or the Dock get a minimal `PATH`, so the fixed
-  locations matter.
+  `~/.local/bin`, `~/.toolbox/bin`, `/opt/homebrew/bin` and `/usr/local/bin`,
+  and on Windows `Kiro-Cli\kiro-cli.exe` (or `Kiro-Cli\bin\kiro-cli.exe`) under
+  `%ProgramFiles%` and `%LOCALAPPDATA%\Programs`. Apps started from Finder or
+  the Dock get a minimal `PATH`, and a service that was already running when
+  the CLI was installed keeps its old `PATH`, so the fixed locations matter.
+  The Windows folders are from `install.ps1` and are not verified on Windows.
 - **Status.** `kiro-cli whoami --format json` (30-second timeout). Signed in
   means exit code 0 and `"accountType"` in the output. When signed out,
   `sign_in_hint` is `kiro-cli login` and `sign_in_command` is
@@ -931,15 +956,52 @@ stay pending and run once the CLI is ready.
 **Desktop app** (`electron/main.ts`). `ensureAIReady()` polls `/health` before
 any window opens and shows a dialog over the splash:
 
-- Not installed: "Wiki Explorer needs Kiro CLI" with **Retry**, **Open download
-  page** (opens `install_url`) and **Quit**.
+- Not installed: "Wiki Explorer needs Kiro CLI" with **Install Kiro CLI** (only
+  when `/health` reports `backend: "kiro"`), **Retry**, **Open download page**
+  (opens `install_url`) and **Quit**. See
+  [Installing Kiro CLI](#installing-kiro-cli).
 - Not signed in: "Sign in to Kiro CLI" with **Sign in**, **Retry** and
   **Quit**. On macOS, Sign in writes `agent-sign-in.command` (running
   `sign_in_command`, that is `kiro-cli login`) to the app's user data folder and
   opens it in Terminal. The app then checks `/health` every 2 seconds for up to
   10 minutes. On other platforms it shows the command to run.
 - A `/health` without `ready` and `installed` means an older agent service is
-  already on port 8000. The app reports it instead of using it.
+  already on port 8000 (only in development, which reuses one). The app
+  reports it instead of using it.
+
+#### Installing Kiro CLI
+
+`electron/kiroCliInstaller.ts` does what Kiro's install scripts
+(`https://cli.kiro.dev/install`, `install.ps1`) do, but downloads the package
+itself so the splash screen can show progress:
+
+1. Read `https://prod.download.cli.kiro.dev/stable/latest/manifest.json` and
+   pick the package the scripts pick: `kirocli-universal-darwin.tar.gz` on
+   macOS; `kirocli-<x86_64|aarch64>-linux.tar.gz` on Linux, or the `-musl`
+   build when glibc is older than 2.34 or absent
+   (`process.report.getReport().header.glibcVersionRuntime`); and
+   `kiro-cli-x86_64-pc-windows-msvc.msi` on Windows. The entry's `download`
+   path must be plain path segments, and it needs a 64-hex `sha256` and a
+   `size`.
+2. Download `https://prod.download.cli.kiro.dev/stable/<download>` (the
+   versioned path, so file and checksum come from the same release) into a
+   new temp folder. It stops if the download grows past `size`, and fails
+   unless the size and SHA-256 match.
+3. Install:
+   - macOS and Linux: `tar -xzf`, then run `kirocli/install.sh` with
+     `KIRO_CLI_SKIP_SETUP=1`, as `install.sh` does. It installs to
+     `~/.local/bin` and adds that folder to `PATH` in the shell's startup file,
+     backing the file up. On macOS the app first requires
+     `codesign --verify --strict` with
+     `anchor apple generic and certificate leaf[subject.OU] = "94KV3E626L"`
+     (Kiro's Developer ID, AMZN Mobile LLC) on `kirocli/bin/kiro-cli`.
+   - Windows: `msiexec /i <msi> /passive /norestart`. Exit 0 or 3010 is
+     success and 1602 means cancelled. Not tested on Windows.
+4. Delete the temp folder, then `ensureAIReady()` checks `/health` again,
+   which leads to the sign-in step.
+
+Quitting during the download aborts it. A failure shows a dialog with the
+reason, and the user can try again.
 - Any other failure shows **Retry** or **Quit**. There is deliberately no
   "continue anyway".
 
@@ -1117,8 +1179,8 @@ npm run electron:dev
    `.ai-logs/wiki.log`. Ctrl+C stops everything.
 
 `npm run electron:dev` starts the server, Vite and Electron. Electron starts the
-agent service from `agents/.venv/bin/python agents/main.py`, unless something
-already answers on port 8000. Set `WIKI_SKIP_AI_GATE=1` to open the window
+agent service from `agents/.venv/bin/python agents/main.py` on port 8000, unless
+an agent service already answers `/health` there. Set `WIKI_SKIP_AI_GATE=1` to open the window
 without the agent service or the CLI, for UI work. Electron then starts no agent
 service at all.
 
@@ -1199,15 +1261,24 @@ When the Electron app launches (`electron/main.ts`):
 1. **Splash and menu.** Shows `build/splash.html` and registers the IPC
    handlers (`get-api-url`, `get-ai-status`, `open-inbox-folder`,
    `reveal-in-finder`).
-2. **Pick the server port** (production only): the first free port from 3001.
-   It's picked first because the agent service needs it for `EXPRESS_URL`.
-3. **Start the agent service**, unless something already answers on port 8000.
-   - Development: `agents/.venv/bin/python agents/main.py`
-   - Production: `Resources/agent/wiki-agent`, with `VAULTS_FILE` set to
-     `<userData>/data/vaults.json` and `WIKI_TEMPLATE_DIR` to
-     `Resources/wiki-template`
+2. **Pick the server port** (production only): the first free port from 3001
+   (`findFreePort()` in `electron/ports.ts`). It's picked first because the
+   agent service needs it for `EXPRESS_URL`. A port is free only if it can be
+   bound on both `127.0.0.1` and `::1`: the window loads
+   `http://localhost:<port>`, which can reach `::1`. If the 100 ports from the
+   default are taken, the OS picks one.
+3. **Start the agent service.**
+   - Production: always its own `Resources/agent/wiki-agent`, on the first
+     free port from 8000 (not the server's), with `AGENT_PORT`, `VAULTS_FILE`
+     (`<userData>/data/vaults.json`) and `WIKI_TEMPLATE_DIR`
+     (`Resources/wiki-template`). Whatever else is on a port is left alone.
+   - Development: port 8000, because `npm run dev:server` expects it there. It
+     reuses an agent service already answering `/health` there (for example
+     from `start-ai.sh`), else starts `agents/.venv/bin/python agents/main.py`.
+     If another program holds 8000, it reports that.
    - Both get `EXPRESS_URL=http://127.0.0.1:<port>` and `PYTHONUNBUFFERED=1`.
-   - Waits up to 15 seconds for `/health`.
+   - Waits up to 15 seconds for `/health`, and stops waiting if the process
+     exits. A retry kills the old process and picks the port again.
 4. **Wait for the agent CLI** with `ensureAIReady()`. See
    [Readiness](#readiness).
 5. **Start the Express server** (production only; development expects
@@ -1281,6 +1352,8 @@ npx tsc -b               # type-check src/
 | `src/**/*.test.tsx` | React component tests |
 | `src/**/*.test.ts` | Hook and utility tests |
 | `server/index.test.ts` | Server tests, including local-only access, history and revert, and the AI proxies against a fake agent service |
+| `electron/kiroCliInstaller.test.ts` | Kiro CLI installer: package choice, manifest checks, verified download, and install with a fake package (real `tar` and `sh`, faked `codesign` and `msiexec`) |
+| `electron/ports.test.ts` | Free-port search with real sockets: ports taken on `127.0.0.1` or only on `::1`, skipped ports, and the OS-picked fallback |
 
 ### Test Stack
 
@@ -1335,9 +1408,14 @@ it('shows loading spinner', () => {
 |------|---------|---------|
 | 5173 | Vite dev server | Frontend with hot reload (development only) |
 | 3001 | Express server | REST API, WebSocket and, in production, the built frontend. The packaged app uses the first free port from 3001. |
-| 8000 | Python agent service | ADD, ASK, create-wiki, bulk edit |
+| 8000 | Python agent service | ADD, ASK, create-wiki, bulk edit. The packaged app uses the first free port from 8000 and gives it to the server as `AGENT_SERVICE_URL`. |
 
 The Express server and the agent service listen on `127.0.0.1` only.
+Development (`npm run dev`, `start-ai.sh`) uses these ports as they are.
+
+The packaged app holds a single-instance lock (`app.requestSingleInstanceLock()`).
+A second copy quits and brings the first to the front, so two copies can't run
+two agent services on the same inbox.
 
 ### Environment Variables
 
@@ -1362,7 +1440,7 @@ environment, or from a `.env` file in the folder the service starts from.
 | `AGENT_FILE_TIMEOUT` | `300` | Seconds for the ADD filing step |
 | `WIKI_TEMPLATE_DIR` | `<repo>/wiki-template` | Template prompts and `llm-rules.md` (Electron sets it) |
 | `VAULTS_FILE` | `<repo>/data/vaults.json` | Wiki registry (Electron sets it) |
-| `AGENT_PORT` | `8000` | Listen port when started as `python main.py` (Electron and the bundle). `start-ai.sh` passes `--port 8000` to uvicorn instead, and Electron always checks port 8000. |
+| `AGENT_PORT` | `8000` | Listen port when started as `python main.py` (Electron and the bundle). The packaged app sets it to the free port it picked. `start-ai.sh` passes `--port 8000` to uvicorn instead. |
 | `EXPRESS_URL` | `http://127.0.0.1:3001` | Where progress events go (Electron sets it) |
 | `KIRO_CLI_PATH` | | Path to `kiro-cli`, read by the Kiro adapter and `start-ai.sh` |
 

@@ -10,6 +10,7 @@ vi.mock('../hooks/useWiki', () => ({
   useRawFiles: vi.fn(),
   useWikis: vi.fn(),
   useWikiSocket: vi.fn(),
+  useDeletedPages: vi.fn(() => ({ pages: [], loading: false, reload: vi.fn() })),
 }))
 vi.mock('./IDELaunchModal', () => ({
   default: ({ onClose }: { onClose: () => void }) => (
@@ -28,7 +29,7 @@ vi.mock('../utils/dragDrop', () => ({
   })),
   resolveDropSnapshot: vi.fn(() => Promise.resolve([])),
 }))
-import { useSearch, useRawFiles, useWikis } from '../hooks/useWiki'
+import { useSearch, useRawFiles, useWikis, useDeletedPages } from '../hooks/useWiki'
 import { resolveDropSnapshot } from '../utils/dragDrop'
 
 const defaultSearch = { query: '', setQuery: vi.fn(), results: [], searching: false }
@@ -70,6 +71,24 @@ describe('Sidebar — wiki mode', () => {
     renderSidebar()
     expect(screen.getByText('Graph view')).toBeInTheDocument()
     expect(screen.getByText('Activity log')).toBeInTheDocument()
+  })
+
+  it('shows a Deleted pages link only when AI Edit has deleted pages', () => {
+    const { unmount } = renderSidebar()
+    expect(screen.queryByText(/Deleted pages/)).not.toBeInTheDocument()
+    unmount()
+
+    vi.mocked(useDeletedPages).mockReturnValue({
+      pages: [{ page: 'people/marcus.md', slug: 'people/marcus', deleted_at: '2026-11-02T10:00:00Z', entry_id: 'ai_bulk_1' }],
+      loading: false,
+      reload: vi.fn(),
+    })
+    try {
+      renderSidebar()
+      expect(screen.getByText('Deleted pages (1)')).toBeInTheDocument()
+    } finally {
+      vi.mocked(useDeletedPages).mockReturnValue({ pages: [], loading: false, reload: vi.fn() })
+    }
   })
 
   it('shows Add Source section', () => {

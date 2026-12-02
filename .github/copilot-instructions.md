@@ -60,6 +60,15 @@ only through the server.
   date) and changed in bulk through `AIEditPanel.tsx` → `/api/ai/edit/preview`
   (the agent edits a scratch copy) and `/api/ai/edit/apply`. Every change is
   recorded in the page's history and can be restored.
+- AI Edit replies: when a preview changes nothing, the user can answer the
+  agent ("Make these changes" or a typed reply), and the next preview sends the
+  earlier exchanges as `history`, because each agent run starts without memory.
+- AI Edit deletes: the agent can't delete files, so it ends its reply with
+  `DELETE wiki/<path>.md` lines. `agents/bulk_edit.py` accepts only existing
+  pages (not `index.md` or `log.md`), and a page is deleted only if the user
+  applies it. Deleted pages keep their text in the history; the sidebar's
+  **Deleted pages** (`DeletedPagesView.tsx`) and `POST /api/wikis/:id/pages/*/restore`
+  bring them back.
 - There are two wiki-creation paths that produce the same result:
   1. **IDE skill**: `/create-wiki` (in `wiki-template/.claude|.cursor|.github/skills/create-wiki/SKILL.md`)
      is run by an IDE assistant (Claude Code, Cursor, Copilot, etc.). It uses the

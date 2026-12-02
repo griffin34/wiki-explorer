@@ -5,6 +5,7 @@ import WikiPage from './components/WikiPage'
 import GraphView from './components/GraphView'
 import LogView from './components/LogView'
 import AskView from './components/AskView'
+import DeletedPagesView from './components/DeletedPagesView'
 import AIToast from './components/AIToast'
 import ReadinessGate from './components/ReadinessGate'
 
@@ -31,6 +32,7 @@ export default function App() {
             <Route path="graph" element={<GraphView />} />
             <Route path="log" element={<LogView />} />
             <Route path="ask" element={<AskView />} />
+            <Route path="deleted" element={<DeletedPagesView />} />
           </Route>
         </Routes>
       </BrowserRouter>

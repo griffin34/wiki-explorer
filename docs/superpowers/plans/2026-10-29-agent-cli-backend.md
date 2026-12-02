@@ -1,6 +1,6 @@
 # Agent CLI backend: plan and status
 
-Status as of 2026-10-30. Branch `agent-cli`. Nothing is pushed. Phases 1 to 4 are done; what's left is the cleanup questions at the end of phase 4.
+Status as of 2026-12-01. Branch `agent-cli`, pushed to `origin/agent-cli`. Phases 1 to 4 are done, plus the follow-ups after phase 4 below; what's left is the cleanup questions at the end of phase 4.
 
 ## Why
 
@@ -455,6 +455,72 @@ card from the main page wait in its inbox until the wiki is opened.
   happens to it until they open it in the app.
 - Verified: unit tests (agent, server, hook) and a live run of the agent service
   with two throwaway wikis and the CLI made unavailable, so nothing was spent.
+
+### After phase 4: free ports (user, 2026-12)
+The user's Mac had DynamoDB Local (Finch) on 127.0.0.1:8000, and the packaged
+app took it for its own agent service and stopped. The user asked that the app
+find open ports when its ports are in use.
+- `electron/ports.ts`: a port is free only if it binds on both `127.0.0.1` and
+  `::1` (the window uses `localhost`); the first free one from the default,
+  else an OS-picked port.
+- Packaged app: always starts its own agent service, on the first free port
+  from 8000, sets `AGENT_PORT` for it and `AGENT_SERVICE_URL` for the server.
+  The server keeps the first free port from 3001. It no longer reuses whatever
+  answers on 8000. A single-instance lock keeps a second copy from running a
+  second agent on the same inbox.
+- Development keeps 3001/5173/8000 fixed (the dev server is started apart from
+  Electron) and still reuses an agent service already on 8000.
+- Verified: the packaged app with DynamoDB on 127.0.0.1:8000 and a test
+  listener on [::1]:3001 started on 3002 and 8001, reached ready and loaded
+  the window; a second copy exited at once.
+
+### After phase 4: the app installs Kiro CLI (user, 2026-11)
+The user asked for the app to download and install Kiro CLI, as it once did
+for Ollama. The startup dialog's **Install Kiro CLI** button (Kiro backend
+only) runs `electron/kiroCliInstaller.ts`: Kiro's release manifest, the
+versioned package, size and SHA-256 checks, on macOS a Developer ID check
+(team 94KV3E626L), then the package's own `install.sh` (to `~/.local/bin`,
+PATH added in the shell startup file as Kiro's script does) or the MSI with
+`msiexec /passive`. The app downloads the package itself, rather than running
+`curl | bash`, so the splash can show progress.
+- Verified: unit tests, and a real install of Kiro CLI 3.8.0 on this Mac into
+  a throwaway HOME (273 MB, 25 s; `kiro-cli --version` ran and the agent
+  service found it).
+- Not verified: Windows (MSI per-machine install, UAC, and where it puts
+  `kiro-cli.exe`; `kiro.py` guesses `%ProgramFiles%\Kiro-Cli`) and Linux.
+- Still open: Sign in only opens a terminal on macOS; Windows and Linux show
+  the command to run.
+
+### After phase 4: AI Edit replies and page deletes (user, 2026-11)
+The user's test: AI Edit "identify duplicates" listed duplicates and suggested
+edits but changed nothing, so there was nothing to accept. The user chose (1) a
+reply to the agent, and (2) page deletion with restore, in the same change.
+- Replies: when a preview changes nothing, `AIEditPanel.tsx` shows **Make these
+  changes** (sends "Make the changes you suggested.") and a reply box. The next
+  `/edit/preview` sends `history: [{instruction, reply}]`, and `edit_prompt()`
+  lists the exchanges before the new instruction. Kept app-side because the
+  Kiro backend deletes each CLI session and each preview uses a new scratch
+  folder. Rejected: resuming the Kiro session (Kiro-only, keeps wiki text in
+  session storage) and telling the agent to always edit (app-specific
+  behavior, and wrong when the user wanted a report).
+- Deletes: the prompt tells the agent to end its reply with
+  `DELETE wiki/<path>.md` lines (like ADD's `MOVE` line). `parse_deletions()`
+  accepts only existing, non-hidden pages other than `index.md` and `log.md`.
+  The preview lists `deletions`; apply deletes only selected ones and records a
+  `delete` change with the page text. The server lists and restores deleted
+  pages (`GET /api/wikis/:id/deleted-pages`, `POST .../pages/*/restore`), shown
+  in the sidebar's **Deleted pages** and on a deleted page's URL.
+- Verified: unit tests (agent, server, UI); the panel layout measured in
+  Electron with long replies and 80 cards at the smallest window size; and one
+  live Kiro CLI 3.5.0 run on a copy of the seed wiki with a planted duplicate
+  (`people/dana.md` beside `people/dana-reyes.md`). That time "identify
+  duplicates" already merged (3 changed pages plus a `DELETE` line), so the app
+  would have shown Apply buttons straight away. The script replied anyway to
+  test the reply path, without applying the first preview; the second run used
+  `DELETE` again, the apply deleted the page, and history recorded the delete.
+  The second run said its earlier "What I changed" wasn't true of the wiki, so
+  the reply prompt now says earlier runs were not saved. It also did an unasked
+  ADD of the planted email; the user can untick those pages.
 
 ## Constraints to keep in mind
 

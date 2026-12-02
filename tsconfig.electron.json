@@ -16,5 +16,5 @@
     "sourceMap": true
   },
   "include": ["electron/**/*.ts"],
-  "exclude": ["node_modules"]
+  "exclude": ["node_modules", "electron/**/*.test.ts"]
 }

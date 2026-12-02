@@ -17,8 +17,9 @@ import {
   FileText,
   Sparkles,
   MessageCircleQuestion,
+  Trash2,
 } from 'lucide-react'
-import { useSearch, useRawFiles, useWikis } from '../hooks/useWiki'
+import { useSearch, useRawFiles, useWikis, useDeletedPages } from '../hooks/useWiki'
 import { api } from '../utils/api'
 import type { WikiPageMeta, SearchResult, PageType, RawFile } from '../types'
 import { typeColor } from '../types'
@@ -591,6 +592,8 @@ export default function Sidebar({ wikiId, pages, mode = 'wiki' }: SidebarProps) 
   const { files: rawFiles, inboxExists, loading: rawLoading, reload: reloadRaw } = useRawFiles(wikiId)
   const { wikis } = useWikis()
   const wikiPath = wikis.find((w) => w.id === wikiId)?.path ?? ''
+  // The page list reloads on every file change, so this follows deletes and restores.
+  const { pages: deletedPages } = useDeletedPages(wikiId, pages)
   const [showSearch, setShowSearch] = useState(false)
 
   const isFolder = mode === 'folder'
@@ -676,6 +679,13 @@ export default function Sidebar({ wikiId, pages, mode = 'wiki' }: SidebarProps) 
               icon={<ScrollText size={14} />}
             />
           </>
+        )}
+        {deletedPages.length > 0 && (
+          <NavItem
+            label={`Deleted pages (${deletedPages.length})`}
+            to={`/wiki/${wikiId}/deleted`}
+            icon={<Trash2 size={14} />}
+          />
         )}
       </div>
 

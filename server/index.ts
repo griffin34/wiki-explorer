@@ -1079,6 +1079,104 @@ app.post('/api/wikis/:id/pages/*/revert', (req, res) => {
   }
 })
 
+/** A page whose latest recorded change deleted it (AI Edit can delete pages). */
+interface DeletedPage {
+  /** Path relative to wiki/, e.g. "people/dana.md" */
+  page: string
+  /** The page id the UI routes to, e.g. "people/dana" */
+  slug: string
+  deleted_at: string
+  /** The history entry that deleted it */
+  entry_id: string
+  /** The AI Edit instruction or edit reason behind the delete */
+  instruction?: string
+  /** The page's text just before it was deleted */
+  content: string
+}
+
+/** Pages that are missing now, whose latest history change deleted them and
+ * kept their text. Newest deletion first. */
+function findDeletedPages(v: WikiConfig): DeletedPage[] {
+  const latest = new Map<string, { entry: ChangelogEntry; change: PageChangeRecord }>()
+  for (const entries of loadAllChangelogEntries(v)) {
+    for (const entry of entries) {
+      for (const change of entry.changes ?? []) {
+        const seen = latest.get(change.page)
+        if (!seen || Date.parse(entry.timestamp) >= Date.parse(seen.entry.timestamp)) {
+          latest.set(change.page, { entry, change })
+        }
+      }
+    }
+  }
+  const deleted: DeletedPage[] = []
+  for (const { entry, change } of latest.values()) {
+    if (change.action !== 'delete' || typeof change.before_content !== 'string') continue
+    const page = resolvePageFile(v, change.page.replace(/\.md$/, ''))
+    if (!page || page.pageFile !== change.page || fs.existsSync(page.filePath)) continue
+    deleted.push({
+      page: change.page,
+      slug: page.pageId,
+      deleted_at: entry.timestamp,
+      entry_id: entry.id,
+      instruction: entry.instruction ?? entry.reason,
+      content: change.before_content,
+    })
+  }
+  return deleted.sort((x, y) => Date.parse(y.deleted_at) - Date.parse(x.deleted_at))
+}
+
+app.get('/api/wikis/:id/deleted-pages', (_req, res) => {
+  try {
+    const v = res.locals.wiki as WikiConfig
+    res.json({ pages: findDeletedPages(v).map(({ content: _content, ...rest }) => rest) })
+  } catch (err) {
+    console.error('[deleted-pages] error:', err)
+    res.status(500).json({ error: String(err) })
+  }
+})
+
+// Bring back a deleted page with the text it had when it was deleted.
+app.post('/api/wikis/:id/pages/*/restore', (req, res) => {
+  try {
+    const v = res.locals.wiki as WikiConfig
+    const page = resolvePageFile(v, (req.params as Record<string, string>)['0'].replace(/\/restore$/, ''))
+    if (!page) return res.status(400).json({ error: 'Invalid page path' })
+    if (fs.existsSync(page.filePath)) {
+      return res.status(409).json({ error: 'A page with this name exists, so there is nothing to restore.' })
+    }
+    const deleted = findDeletedPages(v).find((d) => d.page === page.pageFile)
+    if (!deleted) return res.status(404).json({ error: 'No deleted version of this page was found.' })
+
+    const today = new Date().toISOString().split('T')[0]
+    const newFile = withBody(deleted.content, splitFrontmatter(deleted.content).body, today)
+    const revision = nextRevision(v, page.pageFile, deleted.content)
+    const entry: ChangelogEntry = {
+      id: `revert_${randomUUID().split('-')[0]}`,
+      timestamp: new Date().toISOString(),
+      type: 'revert',
+      reason: `Restored the page deleted on ${deleted.deleted_at.split('T')[0]}`,
+      changes: [{
+        page: page.pageFile,
+        action: 'create',
+        revision,
+        hunks: computeDiffHunks('', newFile),
+        before_content: null,
+        after_content: newFile,
+      }],
+      affected_pages: [page.pageFile],
+      user: 'user',
+    }
+    fs.mkdirSync(path.dirname(page.filePath), { recursive: true })
+    fs.writeFileSync(page.filePath, newFile, { encoding: 'utf-8', flag: 'wx' }) // never overwrite
+    recordChange(v, entry)
+
+    res.json({ success: true, slug: page.pageId, revision, updated: today, changelogId: entry.id })
+  } catch (err) {
+    console.error('[page-restore] error:', err)
+    res.status(500).json({ error: String(err) })
+  }
+})
+
 // ─── Graph ────────────────────────────────────────────────────────────────────
 
 app.get('/api/wikis/:id/graph', (_req, res) => {
